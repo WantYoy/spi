@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "cdp-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "inspector-core",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "cdp-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "inspector-core",
@@ -2667,7 +2667,7 @@ dependencies = [
 
 [[package]]
 name = "inspector-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chromiumoxide",
  "chrono",

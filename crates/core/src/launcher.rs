@@ -7,7 +7,7 @@ pub enum LaunchEngine {
     SystemNormal,
     /// 系统 Chrome/Edge --app 无地址栏模式
     SystemApp,
-    /// Windows 内置 WebView2 窗口
+    /// Windows 内置 WebView2 窗口（独立子进程安全运行）
     #[cfg(target_os = "windows")]
     WindowsEmbedded,
 }
@@ -21,6 +21,22 @@ pub fn pick_free_port(preferred: u16) -> u16 {
         .local_addr()
         .unwrap()
         .port()
+}
+
+/// 生成干净的绝对路径，避开 Windows canonicalize 产生的 `\\?\` 前缀（WebView2/Chrome 不兼容）
+pub fn clean_abs_path(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(path)?;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let s = abs.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        Ok(PathBuf::from(stripped))
+    } else {
+        Ok(abs)
+    }
 }
 
 pub fn detect_system_browser() -> Option<PathBuf> {
@@ -60,10 +76,9 @@ pub fn spawn_system_browser(
     let exe = custom_path
         .map(PathBuf::from)
         .or_else(detect_system_browser)
-        .ok_or("未检测到系统 Chrome / Edge，请手动指定路径")?;
+        .ok_or("未检测到系统 Chrome / Edge，请确认已安装浏览器")?;
 
-    std::fs::create_dir_all(profile_dir)?;
-    let abs_profile = std::fs::canonicalize(profile_dir).unwrap_or_else(|_| profile_dir.to_path_buf());
+    let abs_profile = clean_abs_path(profile_dir)?;
 
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(format!("--remote-debugging-port={port}"))
@@ -81,54 +96,92 @@ pub fn spawn_system_browser(
     Ok(cmd.spawn()?)
 }
 
-/// Windows 专属：在独立线程中启动内置 WebView2 窗口（兼容 GUI 主线程已运行 eframe 的场景）
+/// Windows 专属：以独立子进程启动内置 WebView2（返回标准 Child 句柄，彻底隔离 GUI 与 WebView2）
 #[cfg(target_os = "windows")]
-pub fn spawn_windows_embedded_thread(
-    url: String,
+pub fn spawn_windows_embedded_process(
+    url: &str,
     port: u16,
-    profile_dir: PathBuf,
-    on_window_closed: Option<Box<dyn FnOnce() + Send>>,
-) {
-    std::thread::spawn(move || {
-        use tao::event::{Event, WindowEvent};
-        use tao::event_loop::{ControlFlow, EventLoopBuilder};
-        use tao::platform::windows::EventLoopBuilderExtWindows;
-        use tao::window::WindowBuilder;
-        use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
+    profile_dir: &Path,
+) -> Result<std::process::Child, Box<dyn std::error::Error + Send + Sync>> {
+    let exe = std::env::current_exe()?;
+    let abs_profile = clean_abs_path(profile_dir)?;
 
-        let _ = std::fs::create_dir_all(&profile_dir);
-        let abs_profile = std::fs::canonicalize(&profile_dir).unwrap_or(profile_dir);
+    let child = std::process::Command::new(exe)
+        .arg("--internal-webview")
+        .arg("--wv-url")
+        .arg(url)
+        .arg("--wv-port")
+        .arg(port.to_string())
+        .arg("--wv-profile")
+        .arg(abs_profile)
+        .spawn()?;
 
-        // 关键：允许在非主线程创建 Windows 事件循环
-        let event_loop = EventLoopBuilder::new().with_any_thread(true).build();
-        let window = WindowBuilder::new()
-            .with_title(format!("内置浏览器 (WebView2 | CDP :{port})"))
-            .build(&event_loop)
-            .expect("创建 WebView2 窗口失败");
+    Ok(child)
+}
 
-        let mut web_context = WebContext::new(Some(abs_profile));
-        let _webview = WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_url(&url)
-            .with_devtools(true)
-            .with_additional_browser_args(format!(
-                "--remote-debugging-port={port} --remote-allow-origins=*"
-            ))
-            .build(&window)
-            .expect("初始化 WebView2 失败");
+/// Windows 专属：在 main() 最开头调用，检测是否作为内置 WebView2 子进程启动
+/// 如果命中，直接在真正的主线程接管运行 tao + WebView2，并返回 true
+#[cfg(target_os = "windows")]
+pub fn maybe_run_internal_webview() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|a| a == "--internal-webview") {
+        return false;
+    }
 
-        let mut on_closed = on_window_closed;
-        event_loop.run(move |event, _, control_flow| {
-            *control_flow = ControlFlow::Wait;
-            if let Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } = event
-            {
-                if let Some(cb) = on_closed.take() {
-                    cb();
-                }
-                *control_flow = ControlFlow::Exit;
-            }
-        });
+    let get_arg = |flag: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+
+    let url = get_arg("--wv-url").unwrap_or_else(|| "https://example.com".into());
+    let port: u16 = get_arg("--wv-port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(9222);
+    let profile_dir = get_arg("--wv-profile")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./browser_profile_wv2"));
+
+    run_windows_webview_main_thread(url, port, profile_dir);
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_webview_main_thread(url: String, port: u16, profile_dir: PathBuf) {
+    use tao::dpi::LogicalSize;
+    use tao::event::{Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoop};
+    use tao::window::WindowBuilder;
+    use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
+
+    let abs_profile = clean_abs_path(&profile_dir).unwrap_or(profile_dir);
+
+    let event_loop = EventLoop::new();
+    let window = WindowBuilder::new()
+        .with_title(format!("内置分析浏览器 (WebView2 | CDP :{port})"))
+        .with_inner_size(LogicalSize::new(1180.0, 780.0))
+        .build(&event_loop)
+        .expect("创建 WebView2 窗口失败");
+
+    let mut web_context = WebContext::new(Some(abs_profile));
+    let _webview = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_url(&url)
+        .with_devtools(true)
+        .with_additional_browser_args(format!(
+            "--remote-debugging-port={port} --remote-allow-origins=*"
+        ))
+        .build(&window)
+        .expect("初始化 WebView2 失败（请确认系统已安装 Microsoft Edge WebView2 Runtime）");
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        {
+            *control_flow = ControlFlow::Exit;
+        }
     });
 }

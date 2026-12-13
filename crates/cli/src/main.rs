@@ -43,55 +43,58 @@ struct Cli {
     no_static: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Windows 内置 WebView2 子进程入口（必须在 Tokio 启动前接管主线程）
+    #[cfg(target_os = "windows")]
+    if inspector_core::launcher::maybe_run_internal_webview() {
+        return Ok(());
+    }
+
     let cli = Cli::parse();
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(run_cli(cli))
+}
+
+async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let port = pick_free_port(cli.port);
     let store = new_shared_store();
     let (cmd_tx, cmd_rx) = mpsc::channel::<RecorderCmd>(8);
 
-    let mut system_child = match cli.mode {
-        Mode::System => {
-            let child = spawn_system_browser(
-                &cli.url,
-                port,
-                &cli.profile_dir,
-                cli.app_mode,
-                cli.browser_path.as_deref(),
-            )?;
-            Some(child)
-        }
+    let mut child = match cli.mode {
+        Mode::System => spawn_system_browser(
+            &cli.url,
+            port,
+            &cli.profile_dir,
+            cli.app_mode,
+            cli.browser_path.as_deref(),
+        )?,
         #[cfg(target_os = "windows")]
-        Mode::Embedded => {
-            let tx_close = cmd_tx.clone();
-            inspector_core::launcher::spawn_windows_embedded_thread(
-                cli.url.clone(),
-                port,
-                cli.profile_dir.clone(),
-                Some(Box::new(move || {
-                    let _ = tx_close.blocking_send(RecorderCmd::Stop);
-                })),
-            );
-            None
-        }
+        Mode::Embedded => inspector_core::launcher::spawn_windows_embedded_process(
+            &cli.url,
+            port,
+            &cli.profile_dir,
+        )?,
     };
 
     let store_bg = store.clone();
-    let rec_handle = tokio::spawn(async move {
+    let mut rec_handle = tokio::spawn(async move {
         if let Err(e) = run_cdp_recorder(port, store_bg, cmd_rx, None).await {
             eprintln!("[!] CDP 错误: {e}");
         }
     });
 
-    println!("[*] 已启动录制 (CDP :{port})，按 Ctrl+C 抓取最终快照并导出...");
+    println!("[*] 已启动录制 (CDP :{port})，按 Ctrl+C 或直接关闭浏览器窗口即可自动导出...");
 
-    tokio::signal::ctrl_c().await?;
-    println!("\n[*] 正在抓取快照并导出...");
-    let _ = cmd_tx.send(RecorderCmd::Stop).await;
-    let _ = rec_handle.await;
-
-    if let Some(mut c) = system_child {
-        let _ = c.kill();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            println!("\n[*] 收到 Ctrl+C，正在抓取最终快照并导出...");
+            let _ = cmd_tx.send(RecorderCmd::Stop).await;
+            let _ = rec_handle.await;
+            let _ = child.kill();
+        }
+        _ = &mut rec_handle => {
+            println!("\n[*] 检测到浏览器已关闭，自动停止录制并导出...");
+        }
     }
 
     let mut state = store.write().unwrap();

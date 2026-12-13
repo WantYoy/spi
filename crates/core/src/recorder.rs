@@ -2,7 +2,7 @@ use crate::store::{NetworkRecord, SharedStore, StorageEventRecord, WsFrameRecord
 use futures::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use chromiumoxide::browser::Browser;
 use chromiumoxide::cdp::browser_protocol::{
@@ -70,12 +70,15 @@ pub async fn run_cdp_recorder(
     wait_for_cdp_port(port, 15).await?;
     let (browser, mut handler) = Browser::connect(format!("http://127.0.0.1:{port}")).await?;
 
+    // 监听底层 CDP WebSocket 断开（浏览器关闭时自动触发）
+    let (cdp_closed_tx, mut cdp_closed_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
         while let Some(ev) = handler.next().await {
             if ev.is_err() {
                 break;
             }
         }
+        let _ = cdp_closed_tx.send(());
     });
 
     let page = loop {
@@ -133,7 +136,6 @@ pub async fn run_cdp_recorder(
             st.write().unwrap().push_request(rec);
             cb();
 
-            // 若包含 POST 数据，单独异步拉取，不阻塞后续请求事件
             if has_post {
                 let page_p = page_req.clone();
                 let st_p = st.clone();
@@ -177,7 +179,6 @@ pub async fn run_cdp_recorder(
     let page_fin = page.clone();
     tokio::spawn(async move {
         while let Some(ev) = fin_stream.next().await {
-            // 如果用户已经删了这条记录，直接跳过，省去一次 CDP RPC
             if st.read().unwrap().deleted_ids.contains(ev.request_id.inner()) {
                 continue;
             }
@@ -331,7 +332,6 @@ pub async fn run_cdp_recorder(
         }
     });
 
-    // 抓取快照辅助函数
     let capture_snapshot = || async {
         let cookies = tokio::time::timeout(
             Duration::from_secs(2),
@@ -354,21 +354,42 @@ pub async fn run_cdp_recorder(
         .unwrap_or(serde_json::Value::Null);
 
         let mut w = store.write().unwrap();
-        w.final_cookies = cookies;
-        w.final_page_local_storage = ls;
+        if !cookies.is_null() {
+            w.final_cookies = cookies;
+        }
+        if !ls.is_null() {
+            w.final_page_local_storage = ls;
+        }
     };
 
-    // === 6. 响应控制命令 ===
-    while let Some(cmd) = cmd_rx.recv().await {
-        match cmd {
-            RecorderCmd::SnapshotNow => {
-                capture_snapshot().await;
-                store.write().unwrap().status_text = "已刷新最新 Cookies & localStorage 快照".into();
-                notify();
-            }
-            RecorderCmd::Stop => {
-                capture_snapshot().await;
+    // 启动后先抓一次初始快照，避免直接关浏览器后 Cookie 为空
+    let mut snapshot_ticker = tokio::time::interval(Duration::from_secs(8));
+    snapshot_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut closed_by_browser = false;
+
+    // === 6. 响应控制命令 / 定时快照 / 浏览器关闭断连 ===
+    loop {
+        tokio::select! {
+            _ = &mut cdp_closed_rx => {
+                closed_by_browser = true;
                 break;
+            }
+            _ = snapshot_ticker.tick() => {
+                capture_snapshot().await;
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(RecorderCmd::SnapshotNow) => {
+                        capture_snapshot().await;
+                        store.write().unwrap().status_text = "已刷新最新 Cookies & localStorage".into();
+                        notify();
+                    }
+                    Some(RecorderCmd::Stop) | None => {
+                        capture_snapshot().await;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -376,7 +397,11 @@ pub async fn run_cdp_recorder(
     {
         let mut s = store.write().unwrap();
         s.is_recording = false;
-        s.status_text = "已停止录制".into();
+        s.status_text = if closed_by_browser {
+            "浏览器已关闭，录制自动停止（可继续筛选/导出）".into()
+        } else {
+            "已停止录制".into()
+        };
     }
     notify();
 
