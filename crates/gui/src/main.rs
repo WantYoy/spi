@@ -1,62 +1,137 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::ContextMenuExt;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
+use gpui_kit::*;
+
 use inspector_core::{
     launcher::{pick_free_port, spawn_system_browser, LaunchEngine},
     recorder::{run_cdp_recorder, RecorderCmd},
     store::{new_shared_store, NetworkRecord, SharedStore},
 };
-use std::path::PathBuf;
-use std::sync::Arc;
 use tokio::sync::mpsc;
 
-// === 现代暗色 DevTools 配色表 ===
-const BG_APP: egui::Color32 = egui::Color32::from_rgb(18, 20, 26);
-const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(24, 27, 35);
-const BG_CARD: egui::Color32 = egui::Color32::from_rgb(31, 35, 46);
-const BG_ROW_ALT: egui::Color32 = egui::Color32::from_rgb(27, 30, 39);
-const BG_ROW_HOVER: egui::Color32 = egui::Color32::from_rgb(38, 44, 58);
-const BG_ROW_SELECTED: egui::Color32 = egui::Color32::from_rgb(34, 54, 86);
-const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(46, 52, 68);
-const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(59, 130, 246);
-const ACCENT_GREEN: egui::Color32 = egui::Color32::from_rgb(52, 211, 153);
-const ACCENT_ORANGE: egui::Color32 = egui::Color32::from_rgb(251, 191, 36);
-const ACCENT_RED: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
-const TEXT_BRIGHT: egui::Color32 = egui::Color32::from_rgb(236, 240, 248);
+// === 右键菜单动作定义 ===
+actions!(
+    inspector_ctx,
+    [
+        CtxDeleteReq,
+        CtxDeleteHost,
+        CtxKeepOnlyHost,
+        CtxCopyUrl,
+        CtxCopyCurl,
+        CtxCopyBody,
+    ]
+);
 
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum DetailTab {
-    Headers,
-    Payload,
-    Response,
-    Initiator,
-    Storage,
+// === 现代暗色 DevTools 语义色 ===
+fn c_bg_app() -> Hsla {
+    rgb(0x111318).into()
+}
+fn c_bg_toolbar() -> Hsla {
+    rgb(0x161922).into()
+}
+fn c_bg_card() -> Hsla {
+    rgb(0x1c202b).into()
+}
+fn c_bg_row_alt() -> Hsla {
+    rgb(0x151821).into()
+}
+fn c_bg_row_hover() -> Hsla {
+    rgb(0x222836).into()
+}
+fn c_bg_row_selected() -> Hsla {
+    rgb(0x1e3354).into()
+}
+fn c_border() -> Hsla {
+    rgb(0x2a3040).into()
+}
+fn c_accent() -> Hsla {
+    rgb(0x3b82f6).into()
+}
+fn c_green() -> Hsla {
+    rgb(0x34d399).into()
+}
+fn c_orange() -> Hsla {
+    rgb(0xfbbf24).into()
+}
+fn c_red() -> Hsla {
+    rgb(0xf87171).into()
+}
+fn c_muted() -> Hsla {
+    rgb(0x94a3b8).into()
+}
+fn c_text() -> Hsla {
+    rgb(0xe8edf5).into()
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum StorageSubTab {
-    LocalStorage,
-    Cookies,
-    Timeline,
-    WebSocket,
+fn method_color(method: &str) -> Hsla {
+    match method {
+        "GET" => c_green(),
+        "POST" => c_orange(),
+        "PUT" | "PATCH" => c_accent(),
+        "DELETE" => c_red(),
+        _ => c_muted(),
+    }
 }
 
-enum ContextAction {
-    DeleteSeq(u64),
-    DeleteHost(String),
-    KeepOnlyHost(String),
-    CopyText(String, String),
+fn status_badge(status: Option<i64>) -> (String, Hsla) {
+    match status {
+        Some(s @ 200..=299) => (s.to_string(), c_green()),
+        Some(s @ 300..=399) => (s.to_string(), c_accent()),
+        Some(s @ 400..=499) => (s.to_string(), c_orange()),
+        Some(s @ 500..=599) => (s.to_string(), c_red()),
+        Some(s) => (s.to_string(), c_muted()),
+        None => ("...".into(), c_muted()),
+    }
 }
 
-struct InspectorGuiApp {
+fn pretty_json_if_possible(raw: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .and_then(|v| serde_json::to_string_pretty(&v))
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+fn truncate_preview(content: &str) -> String {
+    const LIMIT: usize = 120_000;
+    if content.len() <= LIMIT {
+        return content.to_string();
+    }
+    let mut end = LIMIT;
+    while !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n\n... [内容过长，界面仅预览前 120KB，请点击「复制」或「导出 JSON」查看全量]",
+        &content[..end]
+    )
+}
+
+struct InspectorApp {
     rt: tokio::runtime::Runtime,
     store: SharedStore,
+    data_version: Arc<AtomicU64>,
+    last_seen_version: u64,
 
-    url_input: String,
+    focus_handle: FocusHandle,
+    url_input: Entity<InputState>,
+    search_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+
     engine: LaunchEngine,
     profile_dir: PathBuf,
-
     cmd_tx: Option<mpsc::Sender<RecorderCmd>>,
     browser_child: Option<std::process::Child>,
 
@@ -64,19 +139,104 @@ struct InspectorGuiApp {
     only_xhr: bool,
     hide_static: bool,
     selected_seq: Option<u64>,
-    detail_tab: DetailTab,
-    storage_sub_tab: StorageSubTab,
+    context_seq: Option<u64>,
+
+    /// 0: Headers & 概览, 1: Payload, 2: Response, 3: JS 调用栈, 4: Storage/Cookies/WS
+    detail_tab: usize,
+    /// 0: localStorage, 1: Cookies, 2: Timeline, 3: WebSocket
+    storage_sub_tab: usize,
 }
 
-impl InspectorGuiApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        load_cjk_font(&cc.egui_ctx);
-        apply_modern_dark_theme(&cc.egui_ctx);
+impl InspectorApp {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入目标网址，例如 https://example.com")
+                .default_value("https://example.com")
+        });
+
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索 #ID / URL / Method / 状态码 / Body...")
+        });
+
+        // 订阅搜索框实时输入
+        let sub_search = cx.subscribe(&search_input, |this, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.search_query = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+
+        // URL 输入框按回车直接开始录制
+        let sub_url = cx.subscribe_in(&url_input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter) && this.browser_child.is_none() {
+                this.start_session(cx);
+            }
+        });
+
+        let store = new_shared_store();
+        let data_version = Arc::new(AtomicU64::new(0));
+
+        // 轻量后台轮询任务：合并高频抓包刷新 + 自动检测浏览器关闭停录
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+
+                let alive = this.update(cx, |this, cx| {
+                    let mut changed = false;
+
+                    // 1. 检查数据版本号是否有更新
+                    let cur_v = this.data_version.load(Ordering::Relaxed);
+                    if cur_v != this.last_seen_version {
+                        this.last_seen_version = cur_v;
+                        changed = true;
+                    }
+
+                    // 2. 检查浏览器子进程是否已由用户主动关闭
+                    let mut exited = false;
+                    if let Some(child) = this.browser_child.as_mut() {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            exited = true;
+                        }
+                    }
+                    if exited {
+                        this.browser_child = None;
+                        if let Some(tx) = this.cmd_tx.take() {
+                            let _ = tx.try_send(RecorderCmd::Stop);
+                        }
+                        let mut w = this.store.write().unwrap();
+                        if w.is_recording {
+                            w.is_recording = false;
+                            w.status_text = "浏览器已关闭，录制自动停止（可继续筛选/导出）".into();
+                        }
+                        changed = true;
+                    }
+
+                    if changed {
+                        cx.notify();
+                    }
+                });
+
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         Self {
             rt: tokio::runtime::Runtime::new().expect("创建 Tokio Runtime 失败"),
-            store: new_shared_store(),
-            url_input: "https://example.com".into(),
+            store,
+            data_version,
+            last_seen_version: 0,
+            focus_handle,
+            url_input,
+            search_input,
+            _subscriptions: vec![sub_search, sub_url],
             engine: LaunchEngine::SystemNormal,
             profile_dir: PathBuf::from("./browser_profile"),
             cmd_tx: None,
@@ -85,17 +245,23 @@ impl InspectorGuiApp {
             only_xhr: false,
             hide_static: true,
             selected_seq: None,
-            detail_tab: DetailTab::Headers,
-            storage_sub_tab: StorageSubTab::LocalStorage,
+            context_seq: None,
+            detail_tab: 0,
+            storage_sub_tab: 0,
         }
     }
 
-    fn start_session(&mut self, ctx: &egui::Context) {
-        self.stop_session();
+    fn bump_version(&self) {
+        self.data_version.fetch_add(1, Ordering::Relaxed);
+    }
 
-        let url = self.url_input.trim().to_string();
+    fn start_session(&mut self, cx: &mut Context<Self>) {
+        self.stop_session(cx);
+
+        let url = self.url_input.read(cx).value().trim().to_string();
         if url.is_empty() {
             self.store.write().unwrap().status_text = "请输入目标 URL".into();
+            cx.notify();
             return;
         }
 
@@ -111,7 +277,6 @@ impl InspectorGuiApp {
             }
             #[cfg(target_os = "windows")]
             LaunchEngine::WindowsEmbedded => {
-                // 使用独立子目录避免与系统 Chrome 锁文件冲突
                 let wv_profile = self.profile_dir.join("webview2");
                 inspector_core::launcher::spawn_windows_embedded_process(&url, port, &wv_profile)
             }
@@ -123,27 +288,33 @@ impl InspectorGuiApp {
             }
             Err(err) => {
                 self.store.write().unwrap().status_text = format!("启动失败: {err}");
+                cx.notify();
                 return;
             }
         }
 
         self.cmd_tx = Some(cmd_tx);
         let store = self.store.clone();
-        let ctx_repaint = ctx.clone();
-        let ctx_err = ctx.clone();
-        let on_update = Arc::new(move || ctx_repaint.request_repaint());
+        let ver = self.data_version.clone();
+        let ver_err = self.data_version.clone();
+        let on_update = Arc::new(move || {
+            ver.fetch_add(1, Ordering::Relaxed);
+        });
 
         self.rt.spawn(async move {
             if let Err(e) = run_cdp_recorder(port, store.clone(), cmd_rx, Some(on_update)).await {
                 let mut w = store.write().unwrap();
                 w.is_recording = false;
                 w.status_text = format!("CDP 错误: {e}");
-                ctx_err.request_repaint();
+                ver_err.fetch_add(1, Ordering::Relaxed);
             }
         });
+
+        self.bump_version();
+        cx.notify();
     }
 
-    fn stop_session(&mut self) {
+    fn stop_session(&mut self, cx: &mut Context<Self>) {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.try_send(RecorderCmd::Stop);
         }
@@ -151,740 +322,829 @@ impl InspectorGuiApp {
             let _ = child.kill();
             let _ = child.wait();
         }
-    }
-
-    /// 检查浏览器进程是否已由用户主动关闭，若是则自动清理句柄并停止录制
-    fn poll_browser_process(&mut self, ctx: &egui::Context) {
-        let mut exited = false;
-        if let Some(child) = self.browser_child.as_mut() {
-            if let Ok(Some(_status)) = child.try_wait() {
-                exited = true;
-            }
-        }
-        if exited {
-            self.browser_child = None;
-            if let Some(tx) = self.cmd_tx.take() {
-                let _ = tx.try_send(RecorderCmd::Stop);
-            }
+        {
             let mut w = self.store.write().unwrap();
             if w.is_recording {
                 w.is_recording = false;
-                w.status_text = "浏览器已关闭，录制自动停止（可继续筛选/导出）".into();
+                w.status_text = "已停止录制".into();
             }
-            ctx.request_repaint();
         }
+        cx.notify();
     }
 
-    fn export_dialog(&mut self) {
+    fn export_json(&mut self, cx: &mut Context<Self>) {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.try_send(RecorderCmd::SnapshotNow);
         }
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name("session_dump.json")
-            .add_filter("JSON 数据包", &["json"])
-            .save_file()
-        {
-            let res = self.store.read().unwrap().export_to_file(&path);
-            let mut w = self.store.write().unwrap();
-            match res {
-                Ok(_) => {
-                    w.status_text = format!(
-                        "已导出 {} 条请求 -> {}",
-                        w.network.len(),
-                        path.display()
-                    );
+        let store = self.store.clone();
+        let ver = self.data_version.clone();
+        // 在后台线程弹出系统文件保存框，避免阻塞 GPUI 渲染线程
+        std::thread::spawn(move || {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name("session_dump.json")
+                .add_filter("JSON 数据包", &["json"])
+                .save_file()
+            {
+                let res = store.read().unwrap().export_to_file(&path);
+                let mut w = store.write().unwrap();
+                match res {
+                    Ok(_) => {
+                        w.status_text =
+                            format!("已导出 {} 条请求 -> {}", w.network.len(), path.display());
+                    }
+                    Err(e) => {
+                        w.status_text = format!("导出失败: {e}");
+                    }
                 }
-                Err(e) => w.status_text = format!("导出失败: {e}"),
+                ver.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        cx.notify();
+    }
+
+    fn active_context_record(&self) -> Option<NetworkRecord> {
+        let seq = self.context_seq.or(self.selected_seq)?;
+        self.store
+            .read()
+            .unwrap()
+            .network
+            .iter()
+            .find(|r| r.seq == seq)
+            .cloned()
+    }
+
+    // === 右键菜单动作处理器 ===
+    fn on_ctx_delete_req(&mut self, _: &CtxDeleteReq, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(seq) = self.context_seq.or(self.selected_seq) {
+            self.store.write().unwrap().remove_by_seq(seq);
+            if self.selected_seq == Some(seq) {
+                self.selected_seq = None;
+            }
+            self.context_seq = None;
+            cx.notify();
+        }
+    }
+
+    fn on_ctx_delete_host(&mut self, _: &CtxDeleteHost, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rec) = self.active_context_record() {
+            let host = rec.host();
+            if !host.is_empty() {
+                self.store.write().unwrap().remove_by_host(&host);
+                self.selected_seq = None;
+                self.context_seq = None;
+                self.store.write().unwrap().status_text = format!("已删除域名 {host} 的全部请求");
+                cx.notify();
             }
         }
     }
-}
 
-impl Drop for InspectorGuiApp {
-    fn drop(&mut self) {
-        self.stop_session();
-    }
-}
-
-impl eframe::App for InspectorGuiApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-
-        // 实时检测系统 Chrome / WebView2 是否已被用户关掉
-        self.poll_browser_process(&ctx);
-
-        // 录制期间低频定时检查子进程退出，保证关浏览器后 0.5 秒内 UI 自动切回空闲态
-        if self.browser_child.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    fn on_ctx_keep_only_host(
+        &mut self,
+        _: &CtxKeepOnlyHost,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rec) = self.active_context_record() {
+            let host = rec.host();
+            if !host.is_empty() {
+                self.store.write().unwrap().keep_only_host(&host);
+                self.store.write().unwrap().status_text = format!("已仅保留域名 {host} 的请求");
+                cx.notify();
+            }
         }
+    }
 
-        let (is_rec, status_text, total_count) = {
-            let s = self.store.read().unwrap();
-            (s.is_recording, s.status_text.clone(), s.network.len())
-        };
+    fn on_ctx_copy_url(&mut self, _: &CtxCopyUrl, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rec) = self.active_context_record() {
+            cx.write_to_clipboard(ClipboardItem::new_string(rec.url));
+            self.store.write().unwrap().status_text = format!("已复制 #{} 的完整 URL", rec.seq);
+            cx.notify();
+        }
+    }
 
-        // ==========================================================
-        // 1. 顶部工具栏（主控栏 + 搜索过滤栏）
-        // ==========================================================
-        egui::Panel::top("top_controls")
-            .frame(
-                egui::Frame::NONE
-                    .fill(BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(14, 10))
-                    .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE)),
-            )
-            .show(ui, |ui| {
-                // 第一行：URL + 引擎 + 录制控制 + 导出
-                ui.horizontal(|ui| {
+    fn on_ctx_copy_curl(&mut self, _: &CtxCopyCurl, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rec) = self.active_context_record() {
+            cx.write_to_clipboard(ClipboardItem::new_string(rec.to_curl()));
+            self.store.write().unwrap().status_text = format!("已复制 #{} 的 cURL 命令", rec.seq);
+            cx.notify();
+        }
+    }
+
+    fn on_ctx_copy_body(&mut self, _: &CtxCopyBody, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rec) = self.active_context_record() {
+            if let Some(body) = rec.response_body {
+                cx.write_to_clipboard(ClipboardItem::new_string(body));
+                self.store.write().unwrap().status_text =
+                    format!("已复制 #{} 的 Response Body", rec.seq);
+                cx.notify();
+            }
+        }
+    }
+
+    // === 渲染顶部工具栏 ===
+    fn render_toolbar(
+        &self,
+        is_rec: bool,
+        status_text: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let running = is_rec || self.browser_child.is_some();
+
+        v_flex()
+            .w_full()
+            .bg(c_bg_toolbar())
+            .border_b_1()
+            .border_color(c_border())
+            .px_3()
+            .py_2()
+            .gap_2()
+            // 第一行：状态灯 + URL + 引擎切换 + 录制/导出
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
                     // 状态指示灯
-                    let dot_color = if is_rec { ACCENT_GREEN } else { TEXT_MUTED };
-                    ui.label(egui::RichText::new("●").color(dot_color).size(13.0));
-
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.url_input)
-                            .desired_width(340.0)
-                            .hint_text("输入目标网址，例如 https://example.com"),
-                    );
-
-                    egui::ComboBox::from_id_salt("engine_select")
-                        .width(175.0)
-                        .selected_text(match self.engine {
-                            LaunchEngine::SystemNormal => "系统 Chrome / Edge",
-                            LaunchEngine::SystemApp => "系统 Chrome (--app)",
-                            #[cfg(target_os = "windows")]
-                            LaunchEngine::WindowsEmbedded => "Windows 内置 WebView2",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.engine,
-                                LaunchEngine::SystemNormal,
-                                "系统 Chrome / Edge",
-                            );
-                            ui.selectable_value(
-                                &mut self.engine,
-                                LaunchEngine::SystemApp,
-                                "系统 Chrome (--app)",
-                            );
-                            #[cfg(target_os = "windows")]
-                            ui.selectable_value(
-                                &mut self.engine,
-                                LaunchEngine::WindowsEmbedded,
-                                "Windows 内置 WebView2",
-                            );
-                        });
-
-                    if !is_rec && self.browser_child.is_none() {
-                        let start_btn = egui::Button::new(
-                            egui::RichText::new("▶ 开始录制")
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(ACCENT_BLUE);
-                        if ui.add(start_btn).clicked() {
-                            self.start_session(&ctx);
-                        }
+                    .child(
+                        div()
+                            .w(px(9.))
+                            .h(px(9.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if is_rec { c_green() } else { c_muted() }),
+                    )
+                    // URL 输入框
+                    .child(
+                        div()
+                            .w(px(340.))
+                            .flex_shrink_0()
+                            .child(Input::new(&self.url_input).small()),
+                    )
+                    // 浏览器引擎分段选择器
+                    .child(self.render_engine_selector(cx))
+                    // 开始 / 停止按钮
+                    .child(if !running {
+                        Button::new("btn-start")
+                            .primary()
+                            .small()
+                            .label("▶ 开始录制")
+                            .on_click(cx.listener(|this, _, _, cx| this.start_session(cx)))
+                            .into_any_element()
                     } else {
-                        let stop_btn = egui::Button::new(
-                            egui::RichText::new("⏹ 停止录制")
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(egui::Color32::from_rgb(200, 62, 62));
-                        if ui.add(stop_btn).clicked() {
-                            self.stop_session();
-                        }
-
-                        if ui
-                            .button("🔄 刷新 Cookie/LS")
-                            .on_hover_text("立即从存活页面同步最新 Cookies 和 localStorage")
-                            .clicked()
-                        {
-                            if let Some(tx) = &self.cmd_tx {
-                                let _ = tx.try_send(RecorderCmd::SnapshotNow);
-                            }
-                        }
-                    }
-
-                    if ui.button("💾 导出 JSON").clicked() {
-                        self.export_dialog();
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(status_text)
-                                .color(if is_rec { ACCENT_GREEN } else { TEXT_MUTED })
-                                .size(12.5),
-                        );
-                    });
-                });
-
-                ui.add_space(8.0);
-
-                // 第二行：搜索 + 过滤 + 批量精简工具
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.search_query)
-                            .desired_width(280.0)
-                            .hint_text("🔍 搜索 #ID / URL / Method / 状态码 / Body"),
-                    );
-                    if !self.search_query.is_empty() && ui.small_button("清除").clicked() {
-                        self.search_query.clear();
-                    }
-
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut self.only_xhr, "仅 XHR/Fetch");
-                    ui.checkbox(&mut self.hide_static, "隐藏静态资源");
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("🗑 清空").clicked() {
-                            self.store.write().unwrap().clear_all();
-                            self.selected_seq = None;
-                        }
-                        if ui
-                            .button("✂ 仅保留命中")
-                            .on_hover_text("彻底删除当前未匹配搜索/过滤条件的所有无关请求")
-                            .clicked()
-                        {
-                            self.store.write().unwrap().keep_only_matching(
-                                &self.search_query,
-                                self.only_xhr,
-                                self.hide_static,
-                            );
-                        }
-                        if ui
-                            .button("🧹 删静态资源")
-                            .on_hover_text("从内存中移除图片/字体/CSS记录")
-                            .clicked()
-                        {
-                            self.store.write().unwrap().remove_static_assets();
-                        }
-                    });
-                });
-            });
-
-        // ==========================================================
-        // 2. 左侧请求列表面板（带 #ID、严格截断防挤爆、右键菜单）
-        // ==========================================================
-        let mut pending_action: Option<ContextAction> = None;
-
-        egui::Panel::left("request_list_panel")
-            .default_size(520.0)
-            .min_size(340.0)
-            .max_size(780.0)
-            .resizable(true)
-            .frame(
-                egui::Frame::NONE
-                    .fill(BG_APP)
-                    .inner_margin(egui::Margin::same(0))
-                    .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE)),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("btn-stop")
+                                    .danger()
+                                    .small()
+                                    .label("⏹ 停止")
+                                    .on_click(cx.listener(|this, _, _, cx| this.stop_session(cx))),
+                            )
+                            .child(
+                                Button::new("btn-snap")
+                                    .outline()
+                                    .small()
+                                    .label("刷新 Cookie/LS")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(tx) = &this.cmd_tx {
+                                            let _ = tx.try_send(RecorderCmd::SnapshotNow);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element()
+                    })
+                    .child(
+                        Button::new("btn-export")
+                            .outline()
+                            .small()
+                            .label("导出 JSON")
+                            .on_click(cx.listener(|this, _, _, cx| this.export_json(cx))),
+                    )
+                    // 右侧状态提示（自动截断，不撑破布局）
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_rec { c_green() } else { c_muted() })
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(status_text),
+                            ),
+                    ),
             )
-            .show(ui, |ui| {
-                let filtered: Vec<NetworkRecord> = {
-                    let s = self.store.read().unwrap();
-                    s.network
-                        .iter()
-                        .filter(|r| {
-                            r.matches_query(&self.search_query)
-                                && (!self.only_xhr
-                                    || matches!(r.resource_type.as_str(), "XHR" | "Fetch"))
-                                && (!self.hide_static || !r.is_static_asset())
-                        })
-                        .cloned()
-                        .collect()
-                };
-
-                // 列表表头栏
-                egui::Frame::NONE
-                    .fill(BG_CARD)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [44.0, 16.0],
-                                egui::Label::new(
-                                    egui::RichText::new("ID").color(TEXT_MUTED).strong().size(11.5),
-                                ),
-                            );
-                            ui.add_sized(
-                                [52.0, 16.0],
-                                egui::Label::new(
-                                    egui::RichText::new("方法").color(TEXT_MUTED).strong().size(11.5),
-                                ),
-                            );
-                            ui.add_sized(
-                                [42.0, 16.0],
-                                egui::Label::new(
-                                    egui::RichText::new("状态").color(TEXT_MUTED).strong().size(11.5),
-                                ),
-                            );
-                            ui.add_sized(
-                                [44.0, 16.0],
-                                egui::Label::new(
-                                    egui::RichText::new("类型").color(TEXT_MUTED).strong().size(11.5),
-                                ),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "请求路径  ({} / {} 条 · 右键行可操作)",
-                                    filtered.len(),
-                                    total_count
-                                ))
-                                .color(TEXT_MUTED)
-                                .strong()
-                                .size(11.5),
-                            );
-                        });
-                    });
-
-                // 垂直滚动列表（禁用横向扩展，确保绝不挤占右侧详情栏）
-                egui::ScrollArea::vertical()
-                    .id_salt("req_list_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-
-                        if filtered.is_empty() {
-                            ui.add_space(40.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("暂无网络请求")
-                                        .color(TEXT_MUTED)
-                                        .size(14.0),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new("点击左上角「▶ 开始录制」启动浏览器抓包")
-                                        .color(TEXT_MUTED)
-                                        .size(12.0),
-                                );
-                            });
-                            return;
-                        }
-
-                        let row_w = ui.available_width().max(260.0);
-
-                        for (idx, rec) in filtered.iter().enumerate() {
-                            let is_selected = self.selected_seq == Some(rec.seq);
-                            let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(row_w, 30.0),
-                                egui::Sense::click(),
-                            );
-
-                            // 左键选中，右键同时也选中该行
-                            if response.clicked() || response.secondary_clicked() {
-                                self.selected_seq = Some(rec.seq);
-                            }
-
-                            // 绘制行背景（选中 / 悬停 / 斑马纹）
-                            let bg = if is_selected {
-                                BG_ROW_SELECTED
-                            } else if response.hovered() {
-                                BG_ROW_HOVER
-                            } else if idx % 2 == 1 {
-                                BG_ROW_ALT
-                            } else {
-                                BG_APP
-                            };
-                            ui.painter().rect_filled(rect, 0.0, bg);
-
-                            // 选中行左侧蓝色高亮指示条
-                            if is_selected {
-                                let bar = egui::Rect::from_min_size(
-                                    rect.min,
-                                    egui::vec2(3.0, rect.height()),
-                                );
-                                ui.painter().rect_filled(bar, 0.0, ACCENT_BLUE);
-                            }
-
-                            // 行内内容渲染（严格裁剪在 rect 内且不拦截点击）
-                            let inner_rect = rect.shrink2(egui::vec2(10.0, 4.0));
-                            ui.scope_builder(
-                                egui::UiBuilder::new().max_rect(inner_rect),
-                                |ui| {
-                                    ui.style_mut().interaction.selectable_labels = false;
-                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-
-                                    ui.horizontal_centered(|ui| {
-                                        // #ID
-                                        ui.add_sized(
-                                            [44.0, 20.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(format!("#{}", rec.seq))
-                                                    .monospace()
-                                                    .color(TEXT_MUTED)
-                                                    .size(11.5),
-                                            ),
+            // 第二行：搜索框 + 勾选过滤 + 批量清理
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(300.))
+                            .flex_shrink_0()
+                            .child(Input::new(&self.search_input).small().cleanable(true)),
+                    )
+                    .child(
+                        Checkbox::new("chk-xhr")
+                            .label("仅 XHR/Fetch")
+                            .checked(self.only_xhr)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.only_xhr = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("chk-static")
+                            .label("隐藏静态资源")
+                            .checked(self.hide_static)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.hide_static = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("btn-clean-static")
+                                    .ghost()
+                                    .small()
+                                    .label("删静态资源")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.write().unwrap().remove_static_assets();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-keep-match")
+                                    .ghost()
+                                    .small()
+                                    .label("仅保留命中")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.write().unwrap().keep_only_matching(
+                                            &this.search_query,
+                                            this.only_xhr,
+                                            this.hide_static,
                                         );
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-clear-all")
+                                    .ghost()
+                                    .small()
+                                    .label("清空全部")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.write().unwrap().clear_all();
+                                        this.selected_seq = None;
+                                        this.context_seq = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
 
-                                        // Method 彩色标签
-                                        let m_color = method_color(&rec.method);
-                                        ui.add_sized(
-                                            [52.0, 20.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(&rec.method)
-                                                    .monospace()
-                                                    .strong()
-                                                    .color(m_color)
-                                                    .size(11.5),
-                                            ),
-                                        );
+    fn render_engine_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut group = h_flex()
+            .bg(c_bg_app())
+            .border_1()
+            .border_color(c_border())
+            .rounded(px(6.))
+            .p(px(2.))
+            .gap(px(2.))
+            .flex_shrink_0();
 
-                                        // Status 状态码
-                                        let (st_text, st_color) = status_badge(rec.status);
-                                        ui.add_sized(
-                                            [42.0, 20.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(st_text)
-                                                    .monospace()
-                                                    .color(st_color)
-                                                    .size(11.5),
-                                            ),
-                                        );
+        let engines: Vec<(LaunchEngine, &str)> = vec![
+            (LaunchEngine::SystemNormal, "Chrome/Edge"),
+            (LaunchEngine::SystemApp, "App 窗口"),
+            #[cfg(target_os = "windows")]
+            (LaunchEngine::WindowsEmbedded, "WebView2"),
+        ];
 
-                                        // 类型
-                                        ui.add_sized(
-                                            [44.0, 20.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(rec.short_type())
-                                                    .color(TEXT_MUTED)
-                                                    .size(11.0),
-                                            ),
-                                        );
-
-                                        // URL（严格单行截断，绝不撑宽面板）
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(rec.compact_url())
-                                                    .color(TEXT_BRIGHT)
-                                                    .size(12.0),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                },
-                            );
-
-                            // 右键菜单（删除、域名批删、复制 URL / cURL / Body）
-                            let seq = rec.seq;
-                            let host = rec.host();
-                            let url_full = rec.url.clone();
-                            let curl_cmd = rec.to_curl();
-                            let body_opt = rec.response_body.clone();
-
-                            response
-                                .on_hover_text(format!("#{seq}  {}\n(右键打开操作菜单)", rec.url))
-                                .context_menu(|ui| {
-                                    ui.set_min_width(190.0);
-                                    ui.label(
-                                        egui::RichText::new(format!("请求 #{seq}"))
-                                            .color(TEXT_MUTED)
-                                            .size(11.5),
-                                    );
-                                    ui.separator();
-
-                                    if ui
-                                        .button(
-                                            egui::RichText::new("🗑 删除此条记录")
-                                                .color(ACCENT_RED),
-                                        )
-                                        .clicked()
-                                    {
-                                        pending_action = Some(ContextAction::DeleteSeq(seq));
-                                        ui.close();
-                                    }
-
-                                    if !host.is_empty() {
-                                        if ui
-                                            .button(format!("🚫 删除同域名 ({host})"))
-                                            .clicked()
-                                        {
-                                            pending_action =
-                                                Some(ContextAction::DeleteHost(host.clone()));
-                                            ui.close();
-                                        }
-                                        if ui
-                                            .button(format!("✂ 仅保留此域名 ({host})"))
-                                            .clicked()
-                                        {
-                                            pending_action =
-                                                Some(ContextAction::KeepOnlyHost(host.clone()));
-                                            ui.close();
-                                        }
-                                    }
-
-                                    ui.separator();
-
-                                    if ui.button("📋 复制完整 URL").clicked() {
-                                        pending_action = Some(ContextAction::CopyText(
-                                            url_full.clone(),
-                                            format!("已复制 #{seq} URL"),
-                                        ));
-                                        ui.close();
-                                    }
-                                    if ui.button("📋 复制为 cURL").clicked() {
-                                        pending_action = Some(ContextAction::CopyText(
-                                            curl_cmd.clone(),
-                                            format!("已复制 #{seq} 的 cURL 命令"),
-                                        ));
-                                        ui.close();
-                                    }
-                                    if let Some(body) = &body_opt {
-                                        if ui.button("📋 复制 Response Body").clicked() {
-                                            pending_action = Some(ContextAction::CopyText(
-                                                body.clone(),
-                                                format!("已复制 #{seq} 的响应体"),
-                                            ));
-                                            ui.close();
-                                        }
-                                    }
-                                });
-                        }
-                    });
-            });
-
-        // 执行右键菜单动作
-        if let Some(act) = pending_action {
-            match act {
-                ContextAction::DeleteSeq(seq) => {
-                    self.store.write().unwrap().remove_by_seq(seq);
-                    if self.selected_seq == Some(seq) {
-                        self.selected_seq = None;
-                    }
-                }
-                ContextAction::DeleteHost(host) => {
-                    self.store.write().unwrap().remove_by_host(&host);
-                    self.selected_seq = None;
-                }
-                ContextAction::KeepOnlyHost(host) => {
-                    self.store.write().unwrap().keep_only_host(&host);
-                }
-                ContextAction::CopyText(text, tip) => {
-                    ctx.copy_text(text);
-                    self.store.write().unwrap().status_text = tip;
-                }
-            }
+        for (idx, (eng, label)) in engines.into_iter().enumerate() {
+            let active = self.engine == eng;
+            group = group.child(
+                div()
+                    .id(("engine-pill", idx))
+                    .px_2()
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .text_xs()
+                    .cursor_pointer()
+                    .bg(if active { c_accent() } else { transparent_black() })
+                    .text_color(if active { white() } else { c_muted() })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.engine = eng;
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
         }
 
-        // ==========================================================
-        // 3. 右侧详情面板（永远稳定显示）
-        // ==========================================================
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(BG_PANEL)
-                    .inner_margin(egui::Margin::same(14)),
+        group
+    }
+
+    // === 渲染左侧虚拟化请求列表（带 #ID 和右键菜单） ===
+    fn render_request_list(
+        &self,
+        filtered: Arc<Vec<NetworkRecord>>,
+        total: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let count = filtered.len();
+        let selected_seq = self.selected_seq;
+
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .bg(c_bg_app())
+            .border_r_1()
+            .border_color(c_border())
+            // 表头
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(30.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .bg(c_bg_card())
+                    .border_b_1()
+                    .border_color(c_border())
+                    .text_xs()
+                    .text_color(c_muted())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(div().w(px(44.)).flex_shrink_0().child("ID"))
+                    .child(div().w(px(50.)).flex_shrink_0().child("方法"))
+                    .child(div().w(px(38.)).flex_shrink_0().child("状态"))
+                    .child(div().w(px(44.)).flex_shrink_0().child("类型"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(format!("请求路径 ({count} / {total} · 右键操作)")),
+                    ),
             )
-            .show(ui, |ui| {
-                // 克隆当前选中的请求，避免长时间持锁
-                let selected_rec: Option<NetworkRecord> = {
-                    let s = self.store.read().unwrap();
-                    self.selected_seq
-                        .and_then(|seq| s.network.iter().find(|r| r.seq == seq).cloned())
-                };
+            // 列表主体
+            .child(if count == 0 {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(c_muted())
+                            .child("暂无网络请求"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c_muted())
+                            .child("点击左上角「▶ 开始录制」启动浏览器抓包"),
+                    )
+                    .into_any_element()
+            } else {
+                uniform_list(
+                    "request-list",
+                    count,
+                    cx.processor(move |_this, range: Range<usize>, _window, cx| {
+                        range
+                            .map(|ix| {
+                                let rec = &filtered[ix];
+                                let seq = rec.seq;
+                                let host = rec.host();
+                                let has_body = rec.response_body.is_some();
+                                let is_selected = selected_seq == Some(seq);
+                                let (st_text, st_color) = status_badge(rec.status);
+                                let m_color = method_color(&rec.method);
 
-                // 顶部 Tab 切换条
-                ui.horizontal(|ui| {
-                    tab_button(ui, &mut self.detail_tab, DetailTab::Headers, "Headers & 概览");
-                    tab_button(ui, &mut self.detail_tab, DetailTab::Payload, "Payload (POST)");
-                    tab_button(ui, &mut self.detail_tab, DetailTab::Response, "Response Body");
-                    tab_button(ui, &mut self.detail_tab, DetailTab::Initiator, "JS 调用栈");
-                    tab_button(
-                        ui,
-                        &mut self.detail_tab,
-                        DetailTab::Storage,
-                        "Storage / Cookies / WS",
-                    );
-                });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // 如果是 Storage 全局视图，不依赖选中某条请求，直接展示
-                if self.detail_tab == DetailTab::Storage {
-                    self.render_storage_panel(ui);
-                    return;
-                }
-
-                let Some(rec) = selected_rec else {
-                    ui.add_space(60.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new("在左侧点击任意一条网络请求即可查看详情")
-                                .color(TEXT_MUTED)
-                                .size(14.5),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new("提示：右键单击列表项可删除无关记录、按域名批删或复制为 cURL")
-                                .color(TEXT_MUTED)
-                                .size(12.0),
-                        );
-                    });
-                    return;
-                };
-
-                // 请求摘要头部卡片
-                egui::Frame::NONE
-                    .fill(BG_CARD)
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("#{}", rec.seq))
-                                    .monospace()
-                                    .color(TEXT_MUTED)
-                                    .strong(),
-                            );
-                            ui.label(
-                                egui::RichText::new(&rec.method)
-                                    .monospace()
-                                    .strong()
-                                    .color(method_color(&rec.method)),
-                            );
-                            let (st_text, st_color) = status_badge(rec.status);
-                            ui.label(
-                                egui::RichText::new(st_text)
-                                    .monospace()
-                                    .strong()
-                                    .color(st_color),
-                            );
-                            if let Some(mime) = &rec.mime_type {
-                                ui.label(egui::RichText::new(mime).color(TEXT_MUTED).size(11.5));
-                            }
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("📋 复制 cURL").clicked() {
-                                        ctx.copy_text(rec.to_curl());
-                                        self.store.write().unwrap().status_text =
-                                            format!("已复制 #{} 的 cURL", rec.seq);
-                                    }
-                                    if ui.small_button("📋 复制 URL").clicked() {
-                                        ctx.copy_text(rec.url.clone());
-                                        self.store.write().unwrap().status_text =
-                                            format!("已复制 #{} 的 URL", rec.seq);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        let mut url_ro = rec.url.as_str();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut url_ro)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_width(f32::INFINITY),
-                        );
-                    });
-
-                ui.add_space(10.0);
-
-                // 详情内容滚动区
-                egui::ScrollArea::vertical()
-                    .id_salt(("detail_scroll", rec.seq, self.detail_tab as u8))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.detail_tab {
-                        DetailTab::Headers => {
-                            section_title(ui, "Request Headers");
-                            render_kv_table(ui, "req_headers_grid", &rec.request_headers);
-
-                            ui.add_space(14.0);
-                            section_title(ui, "Response Headers");
-                            if let Some(resp_h) = &rec.response_headers {
-                                render_kv_table(ui, "resp_headers_grid", resp_h);
-                            } else {
-                                ui.label(egui::RichText::new("暂无响应头").color(TEXT_MUTED));
-                            }
-                        }
-                        DetailTab::Payload => {
-                            if let Some(post) = &rec.post_data {
-                                ui.horizontal(|ui| {
-                                    section_title(ui, "POST Payload");
-                                    if ui.small_button("📋 复制 Payload").clicked() {
-                                        ctx.copy_text(post.clone());
-                                    }
-                                });
-                                show_code_box(ui, &pretty_json_if_possible(post));
-                            } else {
-                                ui.label(
-                                    egui::RichText::new("该请求无 POST Payload 数据")
-                                        .color(TEXT_MUTED),
-                                );
-                            }
-                        }
-                        DetailTab::Response => {
-                            if let Some(body) = &rec.response_body {
-                                ui.horizontal(|ui| {
-                                    section_title(
-                                        ui,
-                                        if rec.is_base64_body {
-                                            "Response Body (Base64)"
-                                        } else {
-                                            "Response Body"
-                                        },
-                                    );
-                                    if ui.small_button("📋 复制 Body").clicked() {
-                                        ctx.copy_text(body.clone());
-                                    }
-                                });
-                                let formatted = if rec.is_base64_body {
-                                    body.clone()
+                                let row_bg = if is_selected {
+                                    c_bg_row_selected()
+                                } else if ix % 2 == 1 {
+                                    c_bg_row_alt()
                                 } else {
-                                    pretty_json_if_possible(body)
+                                    c_bg_app()
                                 };
-                                show_code_box(ui, &formatted);
+
+                                h_flex()
+                                    .id(("req-row", seq))
+                                    .w_full()
+                                    .h(px(34.))
+                                    .px_3()
+                                    .gap_2()
+                                    .items_center()
+                                    .bg(row_bg)
+                                    .border_l(px(3.))
+                                    .border_color(if is_selected {
+                                        c_accent()
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .hover(|s| {
+                                        if is_selected {
+                                            s.bg(c_bg_row_selected())
+                                        } else {
+                                            s.bg(c_bg_row_hover())
+                                        }
+                                    })
+                                    .cursor_pointer()
+                                    // 左键单击选中并展示详情
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.selected_seq = Some(seq);
+                                        this.context_seq = Some(seq);
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    // 右键单击立刻锁定目标行并聚焦以响应菜单 Action
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.selected_seq = Some(seq);
+                                            this.context_seq = Some(seq);
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    // 原生 GPUI 右键上下文菜单
+                                    .context_menu(move |menu, _, _| {
+                                        let mut m = menu
+                                            .label(format!("请求 #{seq}"))
+                                            .separator()
+                                            .menu("删除此条记录", Box::new(CtxDeleteReq));
+                                        if !host.is_empty() {
+                                            m = m
+                                                .menu(
+                                                    format!("删除同域名 ({host})"),
+                                                    Box::new(CtxDeleteHost),
+                                                )
+                                                .menu(
+                                                    format!("仅保留此域名 ({host})"),
+                                                    Box::new(CtxKeepOnlyHost),
+                                                );
+                                        }
+                                        m = m
+                                            .separator()
+                                            .menu("复制完整 URL", Box::new(CtxCopyUrl))
+                                            .menu("复制为 cURL", Box::new(CtxCopyCurl));
+                                        if has_body {
+                                            m = m.menu(
+                                                "复制 Response Body",
+                                                Box::new(CtxCopyBody),
+                                            );
+                                        }
+                                        m
+                                    })
+                                    // #ID 列
+                                    .child(
+                                        div()
+                                            .w(px(44.))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(c_muted())
+                                            .child(format!("#{seq}")),
+                                    )
+                                    // Method 列
+                                    .child(
+                                        div()
+                                            .w(px(50.))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(m_color)
+                                            .child(rec.method.clone()),
+                                    )
+                                    // 状态码列
+                                    .child(
+                                        div()
+                                            .w(px(38.))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(st_color)
+                                            .child(st_text),
+                                    )
+                                    // 资源类型列
+                                    .child(
+                                        div()
+                                            .w(px(44.))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(c_muted())
+                                            .child(rec.short_type().to_string()),
+                                    )
+                                    // URL 列（强制 min_w_0 + 截断，彻底杜绝挤爆布局）
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(c_text())
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(rec.compact_url()),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect()
+                    }),
+                )
+                .flex_1()
+                .w_full()
+                .into_any_element()
+            })
+    }
+
+    // === 渲染右侧详情面板 ===
+    fn render_detail_panel(
+        &self,
+        selected: Option<NetworkRecord>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .bg(c_bg_toolbar())
+            // 顶部 TabBar
+            .child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .pt_2()
+                    .border_b_1()
+                    .border_color(c_border())
+                    .child(
+                        TabBar::new("detail-tabs")
+                            .children(
+                                [
+                                    "Headers & 概览",
+                                    "Payload (POST)",
+                                    "Response Body",
+                                    "JS 调用栈",
+                                    "Storage / Cookies / WS",
+                                ]
+                                .map(Tab::new),
+                            )
+                            .selected_index(self.detail_tab)
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                this.detail_tab = *ix;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // 详情内容区
+            .child(if self.detail_tab == 4 {
+                self.render_storage_view(cx).into_any_element()
+            } else if let Some(rec) = selected {
+                self.render_request_detail(rec, cx).into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(c_muted())
+                            .child("在左侧点击任意一条网络请求即可查看完整详情"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c_muted())
+                            .child("右键单击列表行可删除无关请求、按域名批量清理或复制为 cURL"),
+                    )
+                    .into_any_element()
+            })
+    }
+
+    fn render_request_detail(
+        &self,
+        rec: NetworkRecord,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (st_text, st_color) = status_badge(rec.status);
+        let url_for_copy = rec.url.clone();
+        let curl_for_copy = rec.to_curl();
+        let seq = rec.seq;
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .p_3()
+            .gap_3()
+            // 顶部请求摘要卡片
+            .child(
+                v_flex()
+                    .w_full()
+                    .bg(c_bg_card())
+                    .border_1()
+                    .border_color(c_border())
+                    .rounded(px(8.))
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c_muted())
+                                    .child(format!("#{seq}")),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(c_bg_app())
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(method_color(&rec.method))
+                                    .child(rec.method.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(st_color)
+                                    .child(st_text),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c_muted())
+                                    .child(rec.mime_type.clone().unwrap_or_default()),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("btn-copy-url")
+                                    .outline()
+                                    .xsmall()
+                                    .label("复制 URL")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            url_for_copy.clone(),
+                                        ));
+                                        this.store.write().unwrap().status_text =
+                                            format!("已复制 #{seq} 的 URL");
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-copy-curl")
+                                    .outline()
+                                    .xsmall()
+                                    .label("复制 cURL")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            curl_for_copy.clone(),
+                                        ));
+                                        this.store.write().unwrap().status_text =
+                                            format!("已复制 #{seq} 的 cURL");
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(c_text())
+                            .child(rec.url.clone()),
+                    ),
+            )
+            // 可滚动内容体
+            .child(
+                div()
+                    .id(("detail-body-scroll", seq))
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(match self.detail_tab {
+                        0 => v_flex()
+                            .w_full()
+                            .gap_4()
+                            .child(render_kv_section("Request Headers", &rec.request_headers))
+                            .child(match &rec.response_headers {
+                                Some(h) => render_kv_section("Response Headers", h),
+                                None => render_empty_section("Response Headers", "暂无响应头"),
+                            })
+                            .into_any_element(),
+                        1 => {
+                            if let Some(post) = &rec.post_data {
+                                let copy_val = post.clone();
+                                render_code_section(
+                                    "POST Payload",
+                                    &truncate_preview(&pretty_json_if_possible(post)),
+                                    Some((
+                                        "copy-payload",
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_val.clone(),
+                                            ));
+                                            this.store.write().unwrap().status_text =
+                                                format!("已复制 #{seq} 的 Payload");
+                                            cx.notify();
+                                        }),
+                                    )),
+                                )
+                                .into_any_element()
                             } else {
-                                ui.label(
-                                    egui::RichText::new("暂无响应体（可能尚未加载完成、为 204/302 或已跳过）")
-                                        .color(TEXT_MUTED),
-                                );
+                                render_empty_section("POST Payload", "该请求无 POST 数据")
+                                    .into_any_element()
                             }
                         }
-                        DetailTab::Initiator => {
-                            section_title(ui, "JS 调用栈 (Initiator)");
+                        2 => {
+                            if let Some(body) = &rec.response_body {
+                                let title = if rec.is_base64_body {
+                                    "Response Body (Base64)"
+                                } else {
+                                    "Response Body"
+                                };
+                                let formatted = if rec.is_base64_body {
+                                    truncate_preview(body)
+                                } else {
+                                    truncate_preview(&pretty_json_if_possible(body))
+                                };
+                                let copy_val = body.clone();
+                                render_code_section(
+                                    title,
+                                    &formatted,
+                                    Some((
+                                        "copy-resp-body",
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_val.clone(),
+                                            ));
+                                            this.store.write().unwrap().status_text =
+                                                format!("已复制 #{seq} 的 Response Body");
+                                            cx.notify();
+                                        }),
+                                    )),
+                                )
+                                .into_any_element()
+                            } else {
+                                render_empty_section(
+                                    "Response Body",
+                                    "暂无响应体（尚未加载完成、为 204/302 或无内容）",
+                                )
+                                .into_any_element()
+                            }
+                        }
+                        _ => {
                             let txt =
                                 serde_json::to_string_pretty(&rec.initiator).unwrap_or_default();
-                            show_code_box(ui, &txt);
+                            let copy_val = txt.clone();
+                            render_code_section(
+                                "JS 调用栈 (Initiator)",
+                                &txt,
+                                Some((
+                                    "copy-initiator",
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_val.clone(),
+                                        ));
+                                        this.store.write().unwrap().status_text =
+                                            format!("已复制 #{seq} 的调用栈");
+                                        cx.notify();
+                                    }),
+                                )),
+                            )
+                            .into_any_element()
                         }
-                        DetailTab::Storage => {}
-                    });
-            });
+                    }),
+            )
     }
-}
 
-impl InspectorGuiApp {
-    fn render_storage_panel(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        ui.horizontal(|ui| {
-            ui.selectable_value(
-                &mut self.storage_sub_tab,
-                StorageSubTab::LocalStorage,
-                "localStorage 实时镜像",
-            );
-            ui.selectable_value(
-                &mut self.storage_sub_tab,
-                StorageSubTab::Cookies,
-                "Cookies (含 HttpOnly)",
-            );
-            ui.selectable_value(
-                &mut self.storage_sub_tab,
-                StorageSubTab::Timeline,
-                "Storage 变更时间线",
-            );
-            ui.selectable_value(
-                &mut self.storage_sub_tab,
-                StorageSubTab::WebSocket,
-                "WebSocket 帧",
-            );
-        });
-        ui.add_space(8.0);
-
+    fn render_storage_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let content = {
             let s = self.store.read().unwrap();
             match self.storage_sub_tab {
-                StorageSubTab::LocalStorage => {
+                0 => {
                     if s.mirrored_local_storage.is_empty() && !s.final_page_local_storage.is_null()
                     {
                         serde_json::to_string_pretty(&s.final_page_local_storage)
@@ -893,249 +1153,315 @@ impl InspectorGuiApp {
                         serde_json::to_string_pretty(&s.mirrored_local_storage).unwrap_or_default()
                     }
                 }
-                StorageSubTab::Cookies => {
-                    serde_json::to_string_pretty(&s.final_cookies).unwrap_or_default()
-                }
-                StorageSubTab::Timeline => {
-                    serde_json::to_string_pretty(&s.storage_timeline).unwrap_or_default()
-                }
-                StorageSubTab::WebSocket => {
-                    serde_json::to_string_pretty(&s.websocket_frames).unwrap_or_default()
-                }
+                1 => serde_json::to_string_pretty(&s.final_cookies).unwrap_or_default(),
+                2 => serde_json::to_string_pretty(&s.storage_timeline).unwrap_or_default(),
+                _ => serde_json::to_string_pretty(&s.websocket_frames).unwrap_or_default(),
             }
         };
+        let copy_val = content.clone();
 
-        ui.horizontal(|ui| {
-            if ui.small_button("📋 复制全部内容").clicked() {
-                ctx.copy_text(content.clone());
-                self.store.write().unwrap().status_text = "已复制 Storage/Cookie 数据".into();
-            }
-        });
-        ui.add_space(6.0);
-
-        egui::ScrollArea::vertical()
-            .id_salt(("storage_scroll", self.storage_sub_tab as u8))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                show_code_box(ui, &content);
-            });
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_3()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        TabBar::new("storage-sub-tabs")
+                            .children(
+                                [
+                                    "localStorage 实时镜像",
+                                    "Cookies (含 HttpOnly)",
+                                    "Storage 时间线",
+                                    "WebSocket 帧",
+                                ]
+                                .map(Tab::new),
+                            )
+                            .selected_index(self.storage_sub_tab)
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                this.storage_sub_tab = *ix;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-copy-storage")
+                            .outline()
+                            .xsmall()
+                            .label("复制全部")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                                this.store.write().unwrap().status_text =
+                                    "已复制 Storage / Cookie 数据".into();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("storage-scroll", self.storage_sub_tab))
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .w_full()
+                            .bg(c_bg_app())
+                            .border_1()
+                            .border_color(c_border())
+                            .rounded(px(8.))
+                            .p_3()
+                            .text_xs()
+                            .text_color(c_text())
+                            .child(truncate_preview(&content)),
+                    ),
+            )
     }
 }
 
-fn tab_button(ui: &mut egui::Ui, current: &mut DetailTab, target: DetailTab, label: &str) {
-    let active = *current == target;
-    let text = egui::RichText::new(label)
-        .size(12.5)
-        .color(if active {
-            egui::Color32::WHITE
-        } else {
-            TEXT_MUTED
-        });
-    let btn = egui::Button::new(text).fill(if active { ACCENT_BLUE } else { BG_CARD });
-    if ui.add(btn).clicked() {
-        *current = target;
+impl Drop for InspectorApp {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.try_send(RecorderCmd::Stop);
+        }
+        if let Some(mut child) = self.browser_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
-fn section_title(ui: &mut egui::Ui, title: &str) {
-    ui.label(
-        egui::RichText::new(title)
-            .strong()
-            .color(TEXT_BRIGHT)
-            .size(13.0),
-    );
-    ui.add_space(4.0);
+impl Render for InspectorApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (is_rec, status_text, total, filtered, selected) = {
+            let s = self.store.read().unwrap();
+            let list: Vec<NetworkRecord> = s
+                .network
+                .iter()
+                .filter(|r| {
+                    r.matches_query(&self.search_query)
+                        && (!self.only_xhr || matches!(r.resource_type.as_str(), "XHR" | "Fetch"))
+                        && (!self.hide_static || !r.is_static_asset())
+                })
+                .cloned()
+                .collect();
+            let sel = self
+                .selected_seq
+                .and_then(|seq| s.network.iter().find(|r| r.seq == seq).cloned());
+            (
+                s.is_recording,
+                s.status_text.clone(),
+                s.network.len(),
+                Arc::new(list),
+                sel,
+            )
+        };
+
+        v_flex()
+            .id("inspector-root")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_ctx_delete_req))
+            .on_action(cx.listener(Self::on_ctx_delete_host))
+            .on_action(cx.listener(Self::on_ctx_keep_only_host))
+            .on_action(cx.listener(Self::on_ctx_copy_url))
+            .on_action(cx.listener(Self::on_ctx_copy_curl))
+            .on_action(cx.listener(Self::on_ctx_copy_body))
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(c_text())
+            .child(self.render_toolbar(is_rec, status_text, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        h_resizable("main-split")
+                            .child(
+                                resizable_panel()
+                                    .size(px(540.))
+                                    .size_range(px(340.)..px(860.))
+                                    .child(self.render_request_list(filtered, total, cx)),
+                            )
+                            .child(
+                                resizable_panel().child(self.render_detail_panel(selected, cx)),
+                            ),
+                    ),
+            )
+    }
 }
 
-fn render_kv_table(ui: &mut egui::Ui, id: &str, value: &serde_json::Value) {
+fn render_kv_section(title: &str, value: &serde_json::Value) -> Div {
+    let mut box_el = v_flex()
+        .w_full()
+        .bg(c_bg_app())
+        .border_1()
+        .border_color(c_border())
+        .rounded(px(8.))
+        .overflow_hidden();
+
     if let Some(obj) = value.as_object() {
         if obj.is_empty() {
-            ui.label(egui::RichText::new("(空)").color(TEXT_MUTED));
-            return;
+            box_el = box_el.p_3().child(
+                div()
+                    .text_xs()
+                    .text_color(c_muted())
+                    .child("(空)"),
+            );
+        } else {
+            let mut keys: Vec<&String> = obj.keys().collect();
+            keys.sort();
+            for (i, k) in keys.into_iter().enumerate() {
+                let v = &obj[k];
+                let v_str = v
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| v.to_string());
+                box_el = box_el.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py(px(5.))
+                        .gap_3()
+                        .items_start()
+                        .bg(if i % 2 == 1 { c_bg_row_alt() } else { c_bg_app() })
+                        .child(
+                            div()
+                                .w(px(190.))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c_accent())
+                                .child(k.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(c_text())
+                                .child(v_str),
+                        ),
+                );
+            }
         }
-        egui::Frame::NONE
-            .fill(BG_CARD)
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(10))
-            .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
-            .show(ui, |ui| {
-                egui::Grid::new(id)
-                    .num_columns(2)
-                    .spacing([14.0, 6.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        let mut keys: Vec<&String> = obj.keys().collect();
-                        keys.sort();
-                        for k in keys {
-                            let v = &obj[k];
-                            let v_str = v
-                                .as_str()
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| v.to_string());
-                            ui.label(
-                                egui::RichText::new(k)
-                                    .monospace()
-                                    .color(ACCENT_BLUE)
-                                    .size(12.0),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(v_str)
-                                        .monospace()
-                                        .color(TEXT_BRIGHT)
-                                        .size(12.0),
-                                )
-                                .wrap(),
-                            );
-                            ui.end_row();
-                        }
-                    });
-            });
     } else {
         let raw = serde_json::to_string_pretty(value).unwrap_or_default();
-        show_code_box(ui, &raw);
+        box_el = box_el.p_3().child(div().text_xs().text_color(c_text()).child(raw));
     }
-}
 
-fn show_code_box(ui: &mut egui::Ui, content: &str) {
-    // 防止超大响应体（如几 MB 压缩 JS）导致编辑器卡顿，预览前 120KB，复制仍保留全量
-    let display = if content.len() > 120_000 {
-        let mut end = 120_000;
-        while !content.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!(
-            "{}\n\n... [内容过长，界面仅预览前 120KB，请点击上方「复制」或导出 JSON 查看全量]",
-            &content[..end]
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(c_text())
+                .child(title.to_string()),
         )
-    } else {
-        content.to_string()
-    };
-
-    egui::Frame::NONE
-        .fill(BG_APP)
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8))
-        .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
-        .show(ui, |ui| {
-            let mut ro = display.as_str();
-            ui.add(
-                egui::TextEdit::multiline(&mut ro)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(16),
-            );
-        });
+        .child(box_el)
 }
 
-fn method_color(method: &str) -> egui::Color32 {
-    match method {
-        "GET" => ACCENT_GREEN,
-        "POST" => ACCENT_ORANGE,
-        "PUT" | "PATCH" => ACCENT_BLUE,
-        "DELETE" => ACCENT_RED,
-        _ => TEXT_MUTED,
+fn render_empty_section(title: &str, msg: &str) -> Div {
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(c_text())
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .w_full()
+                .bg(c_bg_app())
+                .border_1()
+                .border_color(c_border())
+                .rounded(px(8.))
+                .p_3()
+                .text_xs()
+                .text_color(c_muted())
+                .child(msg.to_string()),
+        )
+}
+
+fn render_code_section(
+    title: &str,
+    content: &str,
+    copy_btn: Option<(&'static str, impl Fn(&ClickEvent, &mut Window, &mut App) + 'static)>,
+) -> Div {
+    let mut header = h_flex().w_full().items_center().justify_between().child(
+        div()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(c_text())
+            .child(title.to_string()),
+    );
+
+    if let Some((id, handler)) = copy_btn {
+        header = header.child(
+            Button::new(id)
+                .outline()
+                .xsmall()
+                .label("复制全部")
+                .on_click(handler),
+        );
     }
+
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(header)
+        .child(
+            div()
+                .w_full()
+                .bg(c_bg_app())
+                .border_1()
+                .border_color(c_border())
+                .rounded(px(8.))
+                .p_3()
+                .text_xs()
+                .text_color(c_text())
+                .child(content.to_string()),
+        )
 }
 
-fn status_badge(status: Option<i64>) -> (String, egui::Color32) {
-    match status {
-        Some(s @ 200..=299) => (s.to_string(), ACCENT_GREEN),
-        Some(s @ 300..=399) => (s.to_string(), ACCENT_BLUE),
-        Some(s @ 400..=499) => (s.to_string(), ACCENT_ORANGE),
-        Some(s @ 500..=599) => (s.to_string(), ACCENT_RED),
-        Some(s) => (s.to_string(), TEXT_MUTED),
-        None => ("...".into(), TEXT_MUTED),
-    }
-}
-
-fn pretty_json_if_possible(raw: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(raw)
-        .and_then(|v| serde_json::to_string_pretty(&v))
-        .unwrap_or_else(|_| raw.to_string())
-}
-
-fn apply_modern_dark_theme(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        style.spacing.text_edit_width = 240.0;
-
-        let v = &mut style.visuals;
-        v.dark_mode = true;
-        v.panel_fill = BG_PANEL;
-        v.window_fill = BG_CARD;
-        v.extreme_bg_color = BG_APP;
-        v.faint_bg_color = BG_ROW_ALT;
-        v.selection.bg_fill = BG_ROW_SELECTED;
-        v.selection.stroke = egui::Stroke::new(1.0, ACCENT_BLUE);
-
-        let r = egui::CornerRadius::same(6);
-        v.widgets.noninteractive.corner_radius = r;
-        v.widgets.inactive.corner_radius = r;
-        v.widgets.hovered.corner_radius = r;
-        v.widgets.active.corner_radius = r;
-        v.widgets.open.corner_radius = r;
-        v.menu_corner_radius = r;
-        v.window_corner_radius = egui::CornerRadius::same(8);
-
-        v.widgets.inactive.bg_fill = BG_CARD;
-        v.widgets.inactive.weak_bg_fill = BG_CARD;
-        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER_SUBTLE);
-        v.widgets.hovered.bg_fill = BG_ROW_HOVER;
-        v.widgets.hovered.weak_bg_fill = BG_ROW_HOVER;
-        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT_BLUE);
-        v.widgets.active.bg_fill = BG_ROW_SELECTED;
-        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER_SUBTLE);
-    });
-}
-
-fn load_cjk_font(ctx: &egui::Context) {
-    #[cfg(target_os = "windows")]
-    let font_path = r"C:\Windows\Fonts\msyh.ttc";
-    #[cfg(target_os = "macos")]
-    let font_path = "/System/Library/Fonts/PingFang.ttc";
-    #[cfg(target_os = "linux")]
-    let font_path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
-
-    if let Ok(bytes) = std::fs::read(font_path) {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts
-            .font_data
-            .insert("cjk".into(), Arc::new(egui::FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default()
-            .insert(0, "cjk".into());
-        fonts
-            .families
-            .entry(egui::FontFamily::Monospace)
-            .or_default()
-            .push("cjk".into());
-        ctx.set_fonts(fonts);
-    }
-}
-
-fn main() -> eframe::Result<()> {
-    // 关键：Windows 内置 WebView2 子进程入口，直接接管真正的主线程运行，零冲突零闪退
+fn main() {
+    // 关键：Windows 内置 WebView2 子进程入口，必须在 GPUI 启动前直接接管主线程
     #[cfg(target_os = "windows")]
     if inspector_core::launcher::maybe_run_internal_webview() {
-        return Ok(());
+        return;
     }
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1360.0, 840.0])
-            .with_min_inner_size([960.0, 600.0])
-            .with_title("CDP Inspector — 浏览器抓包与逆向分析工具"),
-        ..Default::default()
-    };
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
 
-    eframe::run_native(
-        "cdp-gui",
-        options,
-        Box::new(|cc| Ok(Box::new(InspectorGuiApp::new(cc)))),
-    )
+            let bounds = Bounds::centered(None, size(px(1380.), px(860.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("CDP Inspector — 浏览器抓包与逆向分析工具".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(960.), px(600.))),
+                ..Default::default()
+            };
+
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| InspectorApp::new(window, cx))
+            })
+            .expect("打开主窗口失败");
+
+            cx.activate(true);
+        });
 }

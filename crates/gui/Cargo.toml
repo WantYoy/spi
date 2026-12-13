@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 inspector-core = { path = "../core" }
-eframe = "0.38"
-rfd = "0.15"          # 原生 Windows 文件保存对话框
+gpui-kit = "=0.12.0"
+rfd = "0.15"
 tokio.workspace = true
 serde_json.workspace = true
