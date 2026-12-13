@@ -1,0 +1,9 @@
+[package]
+name = "cdp-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+inspector-core = { path = "../core" }
+clap = { version = "4", features = ["derive"] }
+tokio.workspace = true

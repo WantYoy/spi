@@ -1,0 +1,16 @@
+[package]
+name = "inspector-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+chromiumoxide.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tao = "0.38"
+wry = { version = "0.58", features = ["devtools"] }

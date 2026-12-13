@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/cli", "crates/gui"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+chromiumoxide = { version = "0.9", default-features = false }
+
+[profile.release]
+opt-level = "s"       # 优先优化体积（也可改为 3 追求极致性能）
+lto = "thin"          # 跨 crate 链接优化，兼顾小体积与 CI 编译速度
+codegen-units = 1     # 进一步压缩体积
+strip = true          # 自动剥离调试符号
+panic = "abort"       # 移除展开表，减小二进制体积

@@ -1,0 +1,109 @@
+use clap::{Parser, ValueEnum};
+use inspector_core::{
+    launcher::{pick_free_port, spawn_system_browser},
+    recorder::{run_cdp_recorder, RecorderCmd},
+    store::new_shared_store,
+};
+use std::path::PathBuf;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, ValueEnum)]
+enum Mode {
+    System,
+    #[cfg(target_os = "windows")]
+    Embedded,
+}
+
+#[derive(Parser)]
+#[command(about = "CDP 抓包录制 CLI 工具")]
+struct Cli {
+    #[arg(short, long, default_value = "https://example.com")]
+    url: String,
+
+    #[arg(short, long, value_enum, default_value_t = Mode::System)]
+    mode: Mode,
+
+    #[arg(long, default_value_t = false)]
+    app_mode: bool,
+
+    #[arg(long)]
+    browser_path: Option<PathBuf>,
+
+    #[arg(long, default_value = "./browser_profile")]
+    profile_dir: PathBuf,
+
+    #[arg(short, long, default_value = "session_dump.json")]
+    output: PathBuf,
+
+    #[arg(short, long, default_value_t = 0)]
+    port: u16,
+
+    /// 导出时自动过滤掉图片/字体/CSS等静态资源
+    #[arg(long, default_value_t = false)]
+    no_static: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let cli = Cli::parse();
+    let port = pick_free_port(cli.port);
+    let store = new_shared_store();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<RecorderCmd>(8);
+
+    let mut system_child = match cli.mode {
+        Mode::System => {
+            let child = spawn_system_browser(
+                &cli.url,
+                port,
+                &cli.profile_dir,
+                cli.app_mode,
+                cli.browser_path.as_deref(),
+            )?;
+            Some(child)
+        }
+        #[cfg(target_os = "windows")]
+        Mode::Embedded => {
+            let tx_close = cmd_tx.clone();
+            inspector_core::launcher::spawn_windows_embedded_thread(
+                cli.url.clone(),
+                port,
+                cli.profile_dir.clone(),
+                Some(Box::new(move || {
+                    let _ = tx_close.blocking_send(RecorderCmd::Stop);
+                })),
+            );
+            None
+        }
+    };
+
+    let store_bg = store.clone();
+    let rec_handle = tokio::spawn(async move {
+        if let Err(e) = run_cdp_recorder(port, store_bg, cmd_rx, None).await {
+            eprintln!("[!] CDP 错误: {e}");
+        }
+    });
+
+    println!("[*] 已启动录制 (CDP :{port})，按 Ctrl+C 抓取最终快照并导出...");
+
+    tokio::signal::ctrl_c().await?;
+    println!("\n[*] 正在抓取快照并导出...");
+    let _ = cmd_tx.send(RecorderCmd::Stop).await;
+    let _ = rec_handle.await;
+
+    if let Some(mut c) = system_child {
+        let _ = c.kill();
+    }
+
+    let mut state = store.write().unwrap();
+    if cli.no_static {
+        state.remove_static_assets();
+    }
+    state.export_to_file(&cli.output)?;
+    println!(
+        "[+] 导出成功: {}（共保留 {} 条网络请求）",
+        cli.output.display(),
+        state.network.len()
+    );
+
+    Ok(())
+}
