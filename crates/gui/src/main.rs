@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -13,13 +13,13 @@ use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::*;
 
 use inspector_core::{
-    launcher::{pick_free_port, spawn_system_browser, LaunchEngine},
-    recorder::{run_cdp_recorder, RecorderCmd},
-    store::{new_shared_store, NetworkRecord, SharedStore},
+    launcher::{LaunchEngine, pick_free_port, spawn_system_browser},
+    recorder::{RecorderCmd, run_cdp_recorder},
+    store::{NetworkRecord, SharedStore, new_shared_store},
 };
 use tokio::sync::mpsc;
 
@@ -87,15 +87,24 @@ fn method_color(method: &str) -> Hsla {
     }
 }
 
-fn status_badge(status: Option<i64>) -> (String, Hsla) {
-    match status {
-        Some(s @ 200..=299) => (s.to_string(), c_green()),
-        Some(s @ 300..=399) => (s.to_string(), c_accent()),
-        Some(s @ 400..=499) => (s.to_string(), c_orange()),
-        Some(s @ 500..=599) => (s.to_string(), c_red()),
-        Some(s) => (s.to_string(), c_muted()),
-        None => ("...".into(), c_muted()),
+fn status_badge(status: Option<i64>, error_text: Option<&str>) -> (String, Hsla) {
+    if let Some(s) = status {
+        let color = match s {
+            200..=299 => c_green(),
+            300..=399 => c_accent(),
+            400..=499 => c_orange(),
+            500..=599 => c_red(),
+            _ => c_muted(),
+        };
+        return (s.to_string(), color);
     }
+    if let Some(err) = error_text {
+        if err.starts_with("CANCELED") {
+            return ("CANC".into(), c_muted());
+        }
+        return ("ERR".into(), c_red());
+    }
+    ("...".into(), c_muted())
 }
 
 fn pretty_json_if_possible(raw: &str) -> String {
@@ -171,7 +180,7 @@ impl InspectorApp {
 
         // URL 输入框按回车直接开始录制
         let sub_url = cx.subscribe_in(&url_input, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::PressEnter{ .. }) && this.browser_child.is_none() {
+            if matches!(ev, InputEvent::PressEnter { .. }) && this.browser_child.is_none() {
                 this.start_session(cx);
             }
         });
@@ -523,20 +532,15 @@ impl InspectorApp {
                     )
                     // 右侧状态提示（自动截断，不撑破布局）
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .justify_end()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if is_rec { c_green() } else { c_muted() })
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(status_text),
-                            ),
+                        div().flex_1().min_w_0().flex().justify_end().child(
+                            div()
+                                .text_xs()
+                                .text_color(if is_rec { c_green() } else { c_muted() })
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(status_text),
+                        ),
                     ),
             )
             // 第二行：搜索框 + 勾选过滤 + 批量清理
@@ -640,7 +644,11 @@ impl InspectorApp {
                     .rounded(px(4.))
                     .text_xs()
                     .cursor_pointer()
-                    .bg(if active { c_accent() } else { transparent_black() })
+                    .bg(if active {
+                        c_accent()
+                    } else {
+                        transparent_black()
+                    })
                     .text_color(if active { white() } else { c_muted() })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.engine = eng;
@@ -706,12 +714,7 @@ impl InspectorApp {
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(c_muted())
-                            .child("暂无网络请求"),
-                    )
+                    .child(div().text_sm().text_color(c_muted()).child("暂无网络请求"))
                     .child(
                         div()
                             .text_xs()
@@ -731,7 +734,8 @@ impl InspectorApp {
                                 let host = rec.host();
                                 let has_body = rec.response_body.is_some();
                                 let is_selected = selected_seq == Some(seq);
-                                let (st_text, st_color) = status_badge(rec.status);
+                                let (st_text, st_color) =
+                                    status_badge(rec.status, rec.error_text.as_deref());
                                 let m_color = method_color(&rec.method);
 
                                 let row_bg = if is_selected {
@@ -803,10 +807,7 @@ impl InspectorApp {
                                             .menu("复制完整 URL", Box::new(CtxCopyUrl))
                                             .menu("复制为 cURL", Box::new(CtxCopyCurl));
                                         if has_body {
-                                            m = m.menu(
-                                                "复制 Response Body",
-                                                Box::new(CtxCopyBody),
-                                            );
+                                            m = m.menu("复制 Response Body", Box::new(CtxCopyBody));
                                         }
                                         m
                                     })
@@ -941,7 +942,7 @@ impl InspectorApp {
         rec: NetworkRecord,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (st_text, st_color) = status_badge(rec.status);
+        let (st_text, st_color) = status_badge(rec.status, rec.error_text.as_deref());
         let url_for_copy = rec.url.clone();
         let curl_for_copy = rec.to_curl();
         let seq = rec.seq;
@@ -1267,22 +1268,16 @@ impl Render for InspectorApp {
             .text_color(c_text())
             .child(self.render_toolbar(is_rec, status_text, cx))
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        h_resizable("main-split")
-                            .child(
-                                resizable_panel()
-                                    .size(px(540.))
-                                    .size_range(px(340.)..px(860.))
-                                    .child(self.render_request_list(filtered, total, cx)),
-                            )
-                            .child(
-                                resizable_panel().child(self.render_detail_panel(selected, cx)),
-                            ),
-                    ),
+                div().flex_1().min_h_0().w_full().child(
+                    h_resizable("main-split")
+                        .child(
+                            resizable_panel()
+                                .size(px(540.))
+                                .size_range(px(340.)..px(860.))
+                                .child(self.render_request_list(filtered, total, cx)),
+                        )
+                        .child(resizable_panel().child(self.render_detail_panel(selected, cx))),
+                ),
             )
     }
 }
@@ -1298,12 +1293,9 @@ fn render_kv_section(title: &str, value: &serde_json::Value) -> Div {
 
     if let Some(obj) = value.as_object() {
         if obj.is_empty() {
-            box_el = box_el.p_3().child(
-                div()
-                    .text_xs()
-                    .text_color(c_muted())
-                    .child("(空)"),
-            );
+            box_el = box_el
+                .p_3()
+                .child(div().text_xs().text_color(c_muted()).child("(空)"));
         } else {
             let mut keys: Vec<&String> = obj.keys().collect();
             keys.sort();
@@ -1313,6 +1305,13 @@ fn render_kv_section(title: &str, value: &serde_json::Value) -> Div {
                     .as_str()
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| v.to_string());
+                let is_cookie_header =
+                    matches!(k.to_ascii_lowercase().as_str(), "set-cookie" | "cookie");
+                let key_color = if is_cookie_header {
+                    c_orange()
+                } else {
+                    c_accent()
+                };
                 box_el = box_el.child(
                     h_flex()
                         .w_full()
@@ -1320,14 +1319,18 @@ fn render_kv_section(title: &str, value: &serde_json::Value) -> Div {
                         .py(px(5.))
                         .gap_3()
                         .items_start()
-                        .bg(if i % 2 == 1 { c_bg_row_alt() } else { c_bg_app() })
+                        .bg(if i % 2 == 1 {
+                            c_bg_row_alt()
+                        } else {
+                            c_bg_app()
+                        })
                         .child(
                             div()
                                 .w(px(190.))
                                 .flex_shrink_0()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c_accent())
+                                .text_color(key_color)
                                 .child(k.clone()),
                         )
                         .child(
@@ -1343,7 +1346,9 @@ fn render_kv_section(title: &str, value: &serde_json::Value) -> Div {
         }
     } else {
         let raw = serde_json::to_string_pretty(value).unwrap_or_default();
-        box_el = box_el.p_3().child(div().text_xs().text_color(c_text()).child(raw));
+        box_el = box_el
+            .p_3()
+            .child(div().text_xs().text_color(c_text()).child(raw));
     }
 
     v_flex()
@@ -1387,7 +1392,10 @@ fn render_empty_section(title: &str, msg: &str) -> Div {
 fn render_code_section(
     title: &str,
     content: &str,
-    copy_btn: Option<(&'static str, impl Fn(&ClickEvent, &mut Window, &mut App) + 'static)>,
+    copy_btn: Option<(
+        &'static str,
+        impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    )>,
 ) -> Div {
     let mut header = h_flex().w_full().items_center().justify_between().child(
         div()
@@ -1407,22 +1415,18 @@ fn render_code_section(
         );
     }
 
-    v_flex()
-        .w_full()
-        .gap_2()
-        .child(header)
-        .child(
-            div()
-                .w_full()
-                .bg(c_bg_app())
-                .border_1()
-                .border_color(c_border())
-                .rounded(px(8.))
-                .p_3()
-                .text_xs()
-                .text_color(c_text())
-                .child(content.to_string()),
-        )
+    v_flex().w_full().gap_2().child(header).child(
+        div()
+            .w_full()
+            .bg(c_bg_app())
+            .border_1()
+            .border_color(c_border())
+            .rounded(px(8.))
+            .p_3()
+            .text_xs()
+            .text_color(c_text())
+            .child(content.to_string()),
+    )
 }
 
 fn main() {

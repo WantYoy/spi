@@ -9,15 +9,14 @@ use tokio::sync::{mpsc, oneshot};
 use chromiumoxide::browser::Browser;
 use chromiumoxide::cdp::browser_protocol::{
     dom_storage::{
-        EnableParams as DomStorageEnable, EventDomStorageItemAdded,
-        EventDomStorageItemRemoved, EventDomStorageItemUpdated,
-        EventDomStorageItemsCleared, StorageId,
+        EnableParams as DomStorageEnable, EventDomStorageItemAdded, EventDomStorageItemRemoved,
+        EventDomStorageItemUpdated, EventDomStorageItemsCleared, StorageId,
     },
     network::{
-        EnableParams as NetworkEnable, EventLoadingFinished,
-        EventRequestWillBeSent, EventResponseReceived,
-        EventWebSocketFrameReceived, EventWebSocketFrameSent,
-        GetRequestPostDataParams, GetResponseBodyParams, SetCacheDisabledParams,
+        EnableParams as NetworkEnable, EventLoadingFailed, EventRequestWillBeSent,
+        EventRequestWillBeSentExtraInfo, EventResponseReceived, EventResponseReceivedExtraInfo,
+        EventWebSocketFrameReceived, EventWebSocketFrameSent, GetRequestPostDataParams,
+        SetCacheDisabledParams,
     },
     page::{EnableParams as PageEnable, EventLoadEventFired},
     storage::GetCookiesParams,
@@ -150,7 +149,7 @@ pub async fn run_cdp_recorder(
     }
     notify();
 
-    // === 1. 请求监听 ===
+    // === 1. 请求监听（含重定向响应回填） ===
     let mut req_stream = page.event_listener::<EventRequestWillBeSent>().await?;
     let st = store.clone();
     let cb = notify.clone();
@@ -158,8 +157,19 @@ pub async fn run_cdp_recorder(
     tokio::spawn(async move {
         while let Some(ev) = req_stream.next().await {
             let req_id_str = ev.request_id.inner().to_string();
-            let has_post = ev.request.has_post_data.unwrap_or(false);
 
+            // 如果是 301/302/307/308 重定向，先将上一跳的响应状态码和头回填到前一条记录！
+            if let Some(redir) = &ev.redirect_response {
+                st.write().unwrap().update_response(
+                    &req_id_str,
+                    redir.status,
+                    redir.mime_type.clone(),
+                    serde_json::to_value(&redir.headers).ok(),
+                    ev.r#type.as_ref().map(|t| format!("{t:?}")),
+                );
+            }
+
+            let has_post = ev.request.has_post_data.unwrap_or(false);
             let rec = NetworkRecord {
                 seq: 0,
                 timestamp: chrono::Utc::now().timestamp_millis(),
@@ -185,10 +195,7 @@ pub async fn run_cdp_recorder(
                 let cb_p = cb.clone();
                 let req_id = ev.request_id.clone();
                 tokio::spawn(async move {
-                    if let Ok(resp) = page_p
-                        .execute(GetRequestPostDataParams::new(req_id))
-                        .await
-                    {
+                    if let Ok(resp) = page_p.execute(GetRequestPostDataParams::new(req_id)).await {
                         st_p.write()
                             .unwrap()
                             .update_post_data(&req_id_str, resp.result.post_data);
@@ -216,27 +223,54 @@ pub async fn run_cdp_recorder(
         }
     });
 
-    // === 3. 响应体拉取 ===
-    let mut fin_stream = page.event_listener::<EventLoadingFinished>().await?;
+    // === 3.1 监听 RequestWillBeSentExtraInfo（抓真实 Cookie 请求头） ===
+    let mut req_extra = page
+        .event_listener::<EventRequestWillBeSentExtraInfo>()
+        .await?;
     let st = store.clone();
     let cb = notify.clone();
-    let page_fin = page.clone();
     tokio::spawn(async move {
-        while let Some(ev) = fin_stream.next().await {
-            if st.read().unwrap().deleted_ids.contains(ev.request_id.inner()) {
-                continue;
+        while let Some(ev) = req_extra.next().await {
+            if let Ok(headers) = serde_json::to_value(&ev.headers) {
+                st.write()
+                    .unwrap()
+                    .merge_request_extra_info(ev.request_id.inner(), headers);
+                cb();
             }
-            if let Ok(resp) = page_fin
-                .execute(GetResponseBodyParams::new(ev.request_id.clone()))
-                .await
-            {
-                st.write().unwrap().update_body(
+        }
+    });
+
+    // === 3.2 监听 ResponseReceivedExtraInfo（抓完整 Set-Cookie 响应头） ===
+    let mut resp_extra = page
+        .event_listener::<EventResponseReceivedExtraInfo>()
+        .await?;
+    let st = store.clone();
+    let cb = notify.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = resp_extra.next().await {
+            if let Ok(headers) = serde_json::to_value(&ev.headers) {
+                st.write().unwrap().merge_response_extra_info(
                     ev.request_id.inner(),
-                    resp.result.body,
-                    resp.result.base64_encoded,
+                    ev.status_code,
+                    headers,
                 );
                 cb();
             }
+        }
+    });
+
+    // === 3.3 监听 LoadingFailed（标记失败/取消请求，不再永远显示 ...） ===
+    let mut fail_stream = page.event_listener::<EventLoadingFailed>().await?;
+    let st = store.clone();
+    let cb = notify.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = fail_stream.next().await {
+            st.write().unwrap().mark_loading_failed(
+                ev.request_id.inner(),
+                ev.error_text.clone(),
+                ev.canceled.unwrap_or(false),
+            );
+            cb();
         }
     });
 
@@ -406,18 +440,16 @@ pub async fn run_cdp_recorder(
         }
 
         // 2) 遍历所有打开的 Tab 抓取 localStorage（解决多标签/跳转漏抓问题）
-        let pages_to_scan = match tokio::time::timeout(Duration::from_secs(1), browser.pages()).await
-        {
-            Ok(Ok(list)) if !list.is_empty() => list,
-            _ => vec![page.clone()],
-        };
+        let pages_to_scan =
+            match tokio::time::timeout(Duration::from_secs(1), browser.pages()).await {
+                Ok(Ok(list)) if !list.is_empty() => list,
+                _ => vec![page.clone()],
+            };
 
         for p in pages_to_scan {
-            if let Ok(Ok(eval_res)) = tokio::time::timeout(
-                Duration::from_secs(2),
-                p.evaluate(READ_LOCAL_STORAGE_JS),
-            )
-            .await
+            if let Ok(Ok(eval_res)) =
+                tokio::time::timeout(Duration::from_secs(2), p.evaluate(READ_LOCAL_STORAGE_JS))
+                    .await
             {
                 if let Ok(json_str) = eval_res.into_value::<String>() {
                     if !json_str.is_empty() {

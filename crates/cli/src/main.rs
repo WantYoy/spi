@@ -1,7 +1,7 @@
 use clap::{Parser, ValueEnum};
 use inspector_core::{
     launcher::{pick_free_port, spawn_system_browser},
-    recorder::{run_cdp_recorder, RecorderCmd},
+    recorder::{RecorderCmd, run_cdp_recorder},
     store::new_shared_store,
 };
 use std::path::PathBuf;

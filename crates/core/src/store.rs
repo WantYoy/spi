@@ -15,6 +15,7 @@ pub struct NetworkRecord {
     pub post_data: Option<String>,
     pub initiator: serde_json::Value,
     pub status: Option<i64>,
+    pub error_text: Option<String>, // 新增：记录失败/取消原因 (如 net::ERR_ABORTED)
     pub response_headers: Option<serde_json::Value>,
     pub mime_type: Option<String>,
     pub response_body: Option<String>,
@@ -120,7 +121,10 @@ impl NetworkRecord {
                 if k.starts_with(':') {
                     continue;
                 }
-                let val = v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string());
+                let val = v
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| v.to_string());
                 parts.push(format!("  -H '{}: {}'", esc(k), esc(&val)));
             }
         }
@@ -165,6 +169,9 @@ pub struct RecorderState {
     pub next_seq: u64,
     pub network: Vec<NetworkRecord>,
     pub deleted_ids: HashSet<String>,
+    /// 缓存早到的 ExtraInfo 原始头（防止乱序丢 Cookie / Set-Cookie）
+    pub pending_req_extra: HashMap<String, serde_json::Value>,
+    pub pending_resp_extra: HashMap<String, (serde_json::Value, i64)>,
     pub websocket_frames: Vec<WsFrameRecord>,
     pub storage_timeline: Vec<StorageEventRecord>,
     pub mirrored_local_storage: HashMap<String, HashMap<String, String>>,
@@ -174,10 +181,49 @@ pub struct RecorderState {
     pub is_recording: bool,
 }
 
+/// 大小写不敏感合并 HTTP Headers（用 extra 里的真实头部补充/覆盖基础头部，保留 Set-Cookie / Cookie）
+fn merge_header_maps(target: &mut serde_json::Value, incoming: &serde_json::Value) {
+    let Some(in_obj) = incoming.as_object() else {
+        return;
+    };
+    if !target.is_object() {
+        *target = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let out_obj = target.as_object_mut().unwrap();
+    for (k, v) in in_obj {
+        // 移除大小写不同的旧 key，避免同时出现 "cookie" 和 "Cookie"
+        let lower = k.to_ascii_lowercase();
+        let existing_key = out_obj
+            .keys()
+            .find(|ek| ek.to_ascii_lowercase() == lower)
+            .cloned();
+        if let Some(old_k) = existing_key {
+            if old_k != *k {
+                out_obj.remove(&old_k);
+            }
+        }
+        out_obj.insert(k.clone(), v.clone());
+    }
+}
+
 impl RecorderState {
     pub fn push_request(&mut self, mut rec: NetworkRecord) {
         if self.deleted_ids.contains(&rec.request_id) {
             return;
+        }
+        // 如果 RequestWillBeSentExtraInfo 提前到达，立刻合并
+        if let Some(extra_h) = self.pending_req_extra.remove(&rec.request_id) {
+            merge_header_maps(&mut rec.request_headers, &extra_h);
+        }
+        // 如果 ResponseReceivedExtraInfo 提前到达，立刻合并
+        if let Some((resp_extra_h, st_code)) = self.pending_resp_extra.remove(&rec.request_id) {
+            if rec.status.is_none() {
+                rec.status = Some(st_code);
+            }
+            let target = rec
+                .response_headers
+                .get_or_insert_with(|| serde_json::json!({}));
+            merge_header_maps(target, &resp_extra_h);
         }
         self.next_seq += 1;
         rec.seq = self.next_seq;
@@ -216,8 +262,19 @@ impl RecorderState {
             .find(|r| r.request_id == request_id)
         {
             rec.status = Some(status);
-            rec.mime_type = Some(mime);
-            rec.response_headers = headers;
+            if !mime.is_empty() {
+                rec.mime_type = Some(mime);
+            }
+            // 用合并而不是直接覆盖，避免冲掉 ExtraInfo 已经写入的 Set-Cookie
+            if let Some(h) = headers {
+                if let Some(existing) = rec.response_headers.as_mut() {
+                    let mut merged = h;
+                    merge_header_maps(&mut merged, existing);
+                    rec.response_headers = Some(merged);
+                } else {
+                    rec.response_headers = Some(h);
+                }
+            }
             if rec.resource_type.is_empty() {
                 if let Some(rt) = resource_type {
                     rec.resource_type = rt;
@@ -371,6 +428,8 @@ impl RecorderState {
         self.deleted_ids.clear();
         self.websocket_frames.clear();
         self.storage_timeline.clear();
+        self.pending_req_extra.clear();
+        self.pending_resp_extra.clear();
         self.next_seq = 0;
     }
 
@@ -389,6 +448,87 @@ impl RecorderState {
         let json = serde_json::to_string_pretty(&self.to_export_dump())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         std::fs::write(path, json)
+    }
+
+    /// 合并 RequestWillBeSentExtraInfo（包含真实的 Cookie 等底层请求头）
+    pub fn merge_request_extra_info(&mut self, request_id: &str, headers: serde_json::Value) {
+        if self.deleted_ids.contains(request_id) {
+            return;
+        }
+        if let Some(rec) = self
+            .network
+            .iter_mut()
+            .rev()
+            .find(|r| r.request_id == request_id)
+        {
+            merge_header_maps(&mut rec.request_headers, &headers);
+        } else {
+            self.pending_req_extra
+                .insert(request_id.to_string(), headers);
+        }
+    }
+
+    /// 合并 ResponseReceivedExtraInfo（包含 Set-Cookie 等敏感响应头）
+    pub fn merge_response_extra_info(
+        &mut self,
+        request_id: &str,
+        status_code: i64,
+        headers: serde_json::Value,
+    ) {
+        if self.deleted_ids.contains(request_id) {
+            return;
+        }
+        // 优先匹配同 requestId 且状态码一致（或尚未填状态码）的记录，精准区分重定向前后两跳
+        let target_idx = self
+            .network
+            .iter()
+            .rposition(|r| r.request_id == request_id && r.status == Some(status_code))
+            .or_else(|| {
+                self.network
+                    .iter()
+                    .rposition(|r| r.request_id == request_id && r.status.is_none())
+            })
+            .or_else(|| {
+                self.network
+                    .iter()
+                    .rposition(|r| r.request_id == request_id)
+            });
+
+        if let Some(idx) = target_idx {
+            let rec = &mut self.network[idx];
+            if rec.status.is_none() {
+                rec.status = Some(status_code);
+            }
+            let dst = rec
+                .response_headers
+                .get_or_insert_with(|| serde_json::json!({}));
+            merge_header_maps(dst, &headers);
+        } else {
+            self.pending_resp_extra
+                .insert(request_id.to_string(), (headers, status_code));
+        }
+    }
+
+    /// 记录请求失败或被取消（修复永远显示 ...）
+    pub fn mark_loading_failed(&mut self, request_id: &str, error_text: String, canceled: bool) {
+        if self.deleted_ids.contains(request_id) {
+            return;
+        }
+        if let Some(rec) = self
+            .network
+            .iter_mut()
+            .rev()
+            .find(|r| r.request_id == request_id)
+        {
+            let msg = if canceled && error_text.is_empty() {
+                "CANCELED".to_string()
+            } else if canceled {
+                format!("CANCELED ({error_text})")
+            } else {
+                error_text
+            };
+            rec.error_text = Some(msg);
+        }
     }
 }
 
