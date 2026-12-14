@@ -36,6 +36,9 @@ impl NetworkRecord {
 
     /// 紧凑展示路径（省略协议头，列表更清晰）
     pub fn compact_url(&self) -> String {
+        if self.url.starts_with("blob:") || self.url.starts_with("data:") {
+            return self.url.clone();
+        }
         self.url
             .split_once("://")
             .map(|(_, r)| r.to_string())
@@ -530,7 +533,7 @@ impl RecorderState {
             rec.error_text = Some(msg);
         }
     }
-    
+
     /// 清空内存中残留的旧 Cookie / localStorage 快照
     pub fn clear_storage_snapshots(&mut self) {
         self.mirrored_local_storage.clear();

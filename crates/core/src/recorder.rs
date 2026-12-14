@@ -18,7 +18,7 @@ use chromiumoxide::cdp::browser_protocol::{
         EventWebSocketFrameReceived, EventWebSocketFrameSent, GetRequestPostDataParams,
         SetCacheDisabledParams,
     },
-    page::{EnableParams as PageEnable, EventLoadEventFired},
+    page::{EnableParams as PageEnable, EventLoadEventFired, NavigateParams},
     storage::GetCookiesParams,
 };
 use chromiumoxide::cdp::js_protocol::debugger::EnableParams as DebuggerEnable;
@@ -92,6 +92,7 @@ pub async fn wait_for_cdp_port(
 
 pub async fn run_cdp_recorder(
     port: u16,
+    target_url: String,
     store: SharedStore,
     mut cmd_rx: mpsc::Receiver<RecorderCmd>,
     on_update: Option<NotifyFn>,
@@ -418,6 +419,17 @@ pub async fn run_cdp_recorder(
             let _ = load_tx.try_send(());
         }
     });
+
+    // 所有 CDP 域和事件监听全部挂好后再开始导航，100% 捕获首包（含 403 5s 盾、301/302、首包 Set-Cookie）
+    let trimmed_url = target_url.trim();
+    if !trimmed_url.is_empty() && trimmed_url != "about:blank" {
+        let nav_url = if trimmed_url.contains("://") {
+            trimmed_url.to_string()
+        } else {
+            format!("http://{trimmed_url}")
+        };
+        let _ = page.execute(NavigateParams::new(nav_url)).await;
+    }
 
     // 抓取全量 Cookies + 遍历所有已打开标签页的 localStorage 并合并到镜像表
     let capture_snapshot = || async {

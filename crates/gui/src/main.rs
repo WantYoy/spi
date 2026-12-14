@@ -89,7 +89,7 @@ fn method_color(method: &str) -> Hsla {
     }
 }
 
-fn status_badge(status: Option<i64>, error_text: Option<&str>) -> (String, Hsla) {
+fn status_badge(status: Option<i64>, error_text: Option<&str>, url: &str) -> (String, Hsla) {
     if let Some(s) = status {
         let color = match s {
             200..=299 => c_green(),
@@ -99,6 +99,12 @@ fn status_badge(status: Option<i64>, error_text: Option<&str>) -> (String, Hsla)
             _ => c_muted(),
         };
         return (s.to_string(), color);
+    }
+    if url.starts_with("blob:") {
+        return ("BLOB".into(), c_muted());
+    }
+    if url.starts_with("data:") {
+        return ("DATA".into(), c_muted());
     }
     if let Some(err) = error_text {
         if err.starts_with("CANCELED") {
@@ -281,15 +287,19 @@ impl InspectorApp {
 
         let child_res = match self.engine {
             LaunchEngine::SystemNormal => {
-                spawn_system_browser(&url, port, &self.profile_dir, false, None)
+                spawn_system_browser("about:blank", port, &self.profile_dir, false, None)
             }
             LaunchEngine::SystemApp => {
-                spawn_system_browser(&url, port, &self.profile_dir, true, None)
+                spawn_system_browser("about:blank", port, &self.profile_dir, true, None)
             }
             #[cfg(target_os = "windows")]
             LaunchEngine::WindowsEmbedded => {
                 let wv_profile = self.profile_dir.join("webview2");
-                inspector_core::launcher::spawn_windows_embedded_process(&url, port, &wv_profile)
+                inspector_core::launcher::spawn_windows_embedded_process(
+                    "about:blank",
+                    port,
+                    &wv_profile,
+                )
             }
         };
 
@@ -313,7 +323,9 @@ impl InspectorApp {
         });
 
         self.rt.spawn(async move {
-            if let Err(e) = run_cdp_recorder(port, store.clone(), cmd_rx, Some(on_update)).await {
+            if let Err(e) =
+                run_cdp_recorder(port, url, store.clone(), cmd_rx, Some(on_update)).await
+            {
                 let mut w = store.write().unwrap();
                 w.is_recording = false;
                 w.status_text = format!("CDP 错误: {e}");
@@ -743,7 +755,7 @@ impl InspectorApp {
                                 let has_body = rec.response_body.is_some();
                                 let is_selected = selected_seq == Some(seq);
                                 let (st_text, st_color) =
-                                    status_badge(rec.status, rec.error_text.as_deref());
+                                    status_badge(rec.status, rec.error_text.as_deref(), &rec.url);
                                 let m_color = method_color(&rec.method);
 
                                 let row_bg = if is_selected {
@@ -950,7 +962,7 @@ impl InspectorApp {
         rec: NetworkRecord,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (st_text, st_color) = status_badge(rec.status, rec.error_text.as_deref());
+        let (st_text, st_color) = status_badge(rec.status, rec.error_text.as_deref(), &rec.url);
         let url_for_copy = rec.url.clone();
         let curl_for_copy = rec.to_curl();
         let seq = rec.seq;

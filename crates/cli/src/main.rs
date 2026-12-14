@@ -68,7 +68,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync
 
     let mut child = match cli.mode {
         Mode::System => spawn_system_browser(
-            &cli.url,
+            "about:blank",
             port,
             &cli.profile_dir,
             cli.app_mode,
@@ -76,15 +76,16 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync
         )?,
         #[cfg(target_os = "windows")]
         Mode::Embedded => inspector_core::launcher::spawn_windows_embedded_process(
-            &cli.url,
+            "about:blank",
             port,
             &cli.profile_dir,
         )?,
     };
 
     let store_bg = store.clone();
+    let target_url = cli.url.clone();
     let mut rec_handle = tokio::spawn(async move {
-        if let Err(e) = run_cdp_recorder(port, store_bg, cmd_rx, None).await {
+        if let Err(e) = run_cdp_recorder(port, target_url, store_bg, cmd_rx, None).await {
             eprintln!("[!] CDP 错误: {e}");
         }
     });
