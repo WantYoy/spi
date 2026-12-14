@@ -45,37 +45,98 @@ const READ_LOCAL_STORAGE_JS: &str = r#"(() => {
     }
 })()"#;
 
-/// 纯 Tokio HTTP/1.0 获取 http://127.0.0.1:{port}/json/version 中的浏览器根 WebSocket URL
+fn try_parse_http_json(buf: &[u8]) -> Option<Value> {
+    let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let headers_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let body = &buf[header_end + 4..];
+
+    for line in headers_str.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = v.trim().parse::<usize>() {
+                    if body.len() < len {
+                        return None;
+                    }
+                    return serde_json::from_slice(&body[..len]).ok();
+                }
+            }
+        }
+    }
+
+    serde_json::from_slice(body).ok()
+}
+
+async fn http_get_json(port: u16, path: &str) -> Result<Value, String> {
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .map_err(|_| "TCP 连接超时".to_string())?
+    .map_err(|e| format!("TCP 连接失败: {e}"))?;
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("发送请求失败: {e}"))?;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+
+    loop {
+        let remain = read_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remain, stream.read(&mut tmp)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(val) = try_parse_http_json(&buf) {
+                    return Ok(val);
+                }
+            }
+            Ok(Err(e)) => return Err(format!("读取响应失败: {e}")),
+            Err(_) => break,
+        }
+    }
+
+    if let Some(val) = try_parse_http_json(&buf) {
+        return Ok(val);
+    }
+
+    let preview: String = String::from_utf8_lossy(&buf).chars().take(160).collect();
+    Err(format!("解析失败 ({} bytes): {preview}", buf.len()))
+}
+
+/// 获取 http://127.0.0.1:{port}/json/version 中的浏览器根 WebSocket URL
 async fn fetch_browser_ws_url(
     port: u16,
     timeout_secs: u64,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last_err = String::new();
+
     while tokio::time::Instant::now() < deadline {
-        if let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
-            let req = format!(
-                "GET /json/version HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-            );
-            if stream.write_all(req.as_bytes()).await.is_ok() {
-                let mut buf = Vec::new();
-                if tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut buf))
-                    .await
-                    .is_ok()
-                {
-                    let text = String::from_utf8_lossy(&buf);
-                    if let Some((_, body)) = text.split_once("\r\n\r\n") {
-                        if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
-                            if let Some(ws) = v["webSocketDebuggerUrl"].as_str() {
-                                return Ok(ws.to_string());
-                            }
-                        }
-                    }
+        match http_get_json(port, "/json/version").await {
+            Ok(v) => {
+                if let Some(ws) = v["webSocketDebuggerUrl"].as_str() {
+                    return Ok(ws.to_string());
                 }
+                last_err = format!("缺少 webSocketDebuggerUrl: {v}");
+            }
+            Err(e) => {
+                last_err = e;
             }
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    Err(format!("等待 127.0.0.1:{port}/json/version 就绪超时").into())
+
+    Err(format!("等待 127.0.0.1:{port}/json/version 就绪超时 ({last_err})").into())
 }
 
 /// 轻量级直连 CDP JSON-RPC 客户端（完整支持多 Target 扁平化 sessionId 路由）
