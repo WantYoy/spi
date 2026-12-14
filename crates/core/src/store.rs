@@ -41,27 +41,35 @@ impl NetworkRecord {
             .unwrap_or_else(|| self.url.clone())
     }
 
-    /// 简短资源类型标签
+    /// 简短资源类型标签（兼容 Xhr / XHR 等各种大小写）
     pub fn short_type(&self) -> &str {
-        match self.resource_type.as_str() {
-            "XHR" => "XHR",
-            "Fetch" => "Fetch",
-            "Document" => "Doc",
-            "Script" => "JS",
-            "Stylesheet" => "CSS",
-            "Image" => "Img",
-            "Font" => "Font",
-            "WebSocket" => "WS",
-            "Media" => "Media",
+        match self.resource_type.to_ascii_lowercase().as_str() {
+            "xhr" => "XHR",
+            "fetch" => "Fetch",
+            "document" => "Doc",
+            "script" => "JS",
+            "stylesheet" => "CSS",
+            "image" => "Img",
+            "font" => "Font",
+            "websocket" => "WS",
+            "media" => "Media",
             "" => "-",
-            other => other,
+            _ => self.resource_type.as_str(),
         }
+    }
+
+    /// 是否为 XHR 或 Fetch 接口请求（大小写不敏感）
+    pub fn is_xhr_or_fetch(&self) -> bool {
+        matches!(
+            self.resource_type.to_ascii_lowercase().as_str(),
+            "xhr" | "fetch"
+        )
     }
 
     /// 判断是否为常见静态资源
     pub fn is_static_asset(&self) -> bool {
-        let rt = self.resource_type.as_str();
-        if matches!(rt, "Image" | "Font" | "Stylesheet" | "Media") {
+        let rt = self.resource_type.to_ascii_lowercase();
+        if matches!(rt.as_str(), "image" | "font" | "stylesheet" | "media") {
             return true;
         }
         let mime = self.mime_type.as_deref().unwrap_or("").to_lowercase();
@@ -196,6 +204,7 @@ impl RecorderState {
         status: i64,
         mime: String,
         headers: Option<serde_json::Value>,
+        resource_type: Option<String>,
     ) {
         if self.deleted_ids.contains(request_id) {
             return;
@@ -209,7 +218,82 @@ impl RecorderState {
             rec.status = Some(status);
             rec.mime_type = Some(mime);
             rec.response_headers = headers;
+            if rec.resource_type.is_empty() {
+                if let Some(rt) = resource_type {
+                    rec.resource_type = rt;
+                }
+            }
         }
+    }
+
+    /// 将页面实抓的某 origin 完整 localStorage 与本地镜像合并，并自动补齐差异时间线
+    /// 返回是否有实际变更
+    pub fn sync_origin_local_storage(
+        &mut self,
+        origin: String,
+        latest: HashMap<String, String>,
+    ) -> bool {
+        if origin.is_empty() || origin == "null" {
+            return false;
+        }
+        let prev = self
+            .mirrored_local_storage
+            .get(&origin)
+            .cloned()
+            .unwrap_or_default();
+
+        if prev == latest {
+            return false;
+        }
+
+        let now = chrono::Utc::now().timestamp_millis();
+
+        // 新增 / 更新
+        for (k, v) in &latest {
+            match prev.get(k) {
+                None => {
+                    self.storage_timeline.push(StorageEventRecord {
+                        timestamp: now,
+                        action: "snapshot_added".into(),
+                        is_local_storage: true,
+                        origin: origin.clone(),
+                        key: Some(k.clone()),
+                        old_value: None,
+                        new_value: Some(v.clone()),
+                    });
+                }
+                Some(old) if old != v => {
+                    self.storage_timeline.push(StorageEventRecord {
+                        timestamp: now,
+                        action: "snapshot_updated".into(),
+                        is_local_storage: true,
+                        origin: origin.clone(),
+                        key: Some(k.clone()),
+                        old_value: Some(old.clone()),
+                        new_value: Some(v.clone()),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // 删除
+        for (k, old) in &prev {
+            if !latest.contains_key(k) {
+                self.storage_timeline.push(StorageEventRecord {
+                    timestamp: now,
+                    action: "snapshot_removed".into(),
+                    is_local_storage: true,
+                    origin: origin.clone(),
+                    key: Some(k.clone()),
+                    old_value: Some(old.clone()),
+                    new_value: None,
+                });
+            }
+        }
+
+        self.mirrored_local_storage.insert(origin, latest);
+        true
     }
 
     pub fn update_body(&mut self, request_id: &str, body: String, base64: bool) {
@@ -270,7 +354,7 @@ impl RecorderState {
         let mut removed = Vec::new();
         self.network.retain(|r| {
             let keep = r.matches_query(query)
-                && (!only_xhr || matches!(r.resource_type.as_str(), "XHR" | "Fetch"))
+                && (!only_xhr || r.is_xhr_or_fetch())
                 && (!hide_static || !r.is_static_asset());
             if !keep {
                 removed.push(r.request_id.clone());

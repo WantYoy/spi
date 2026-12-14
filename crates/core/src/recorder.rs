@@ -1,5 +1,7 @@
 use crate::store::{NetworkRecord, SharedStore, StorageEventRecord, WsFrameRecord};
 use futures::StreamExt;
+use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -9,7 +11,7 @@ use chromiumoxide::cdp::browser_protocol::{
     dom_storage::{
         EnableParams as DomStorageEnable, EventDomStorageItemAdded,
         EventDomStorageItemRemoved, EventDomStorageItemUpdated,
-        EventDomStorageItemsCleared,
+        EventDomStorageItemsCleared, StorageId,
     },
     network::{
         EnableParams as NetworkEnable, EventLoadingFinished,
@@ -17,19 +19,59 @@ use chromiumoxide::cdp::browser_protocol::{
         EventWebSocketFrameReceived, EventWebSocketFrameSent,
         GetRequestPostDataParams, GetResponseBodyParams, SetCacheDisabledParams,
     },
+    page::{EnableParams as PageEnable, EventLoadEventFired},
     storage::GetCookiesParams,
 };
 use chromiumoxide::cdp::js_protocol::debugger::EnableParams as DebuggerEnable;
 
 #[derive(Debug)]
 pub enum RecorderCmd {
-    /// 立刻抓取一次当前页面最新的 Cookies 和 localStorage
+    /// 立刻抓取一次当前所有标签页最新的 Cookies 和 localStorage
     SnapshotNow,
     /// 抓取最终快照并退出录制循环
     Stop,
 }
 
 pub type NotifyFn = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Deserialize)]
+struct PageStoragePayload {
+    origin: String,
+    items: HashMap<String, String>,
+}
+
+const READ_LOCAL_STORAGE_JS: &str = r#"(() => {
+    try {
+        const origin = window.location.origin;
+        if (!origin || origin === 'null') return '';
+        const items = {};
+        const ls = window.localStorage;
+        for (let i = 0; i < ls.length; i++) {
+            const k = ls.key(i);
+            if (k !== null) {
+                items[k] = ls.getItem(k) ?? '';
+            }
+        }
+        return JSON.stringify({ origin, items });
+    } catch (e) {
+        return '';
+    }
+})()"#;
+
+fn resolve_storage_origin(sid: &StorageId) -> String {
+    if let Some(o) = sid.security_origin.as_deref() {
+        if !o.is_empty() {
+            return o.to_string();
+        }
+    }
+    if let Some(sk) = sid.storage_key.as_ref() {
+        let s = sk.inner().trim_end_matches('/');
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    "(unknown)".to_string()
+}
 
 pub async fn wait_for_cdp_port(
     port: u16,
@@ -70,7 +112,6 @@ pub async fn run_cdp_recorder(
     wait_for_cdp_port(port, 15).await?;
     let (browser, mut handler) = Browser::connect(format!("http://127.0.0.1:{port}")).await?;
 
-    // 监听底层 CDP WebSocket 断开（浏览器关闭时自动触发）
     let (cdp_closed_tx, mut cdp_closed_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
         while let Some(ev) = handler.next().await {
@@ -89,6 +130,8 @@ pub async fn run_cdp_recorder(
         tokio::time::sleep(Duration::from_millis(150)).await;
     };
 
+    // 关键：同时开启 Page、Network、DOMStorage、Debugger 域
+    let _ = page.execute(PageEnable::default()).await;
     page.execute(
         NetworkEnable::builder()
             .max_total_buffer_size(200 * 1024 * 1024)
@@ -97,7 +140,7 @@ pub async fn run_cdp_recorder(
     )
     .await?;
     page.execute(SetCacheDisabledParams::new(true)).await?;
-    page.execute(DomStorageEnable::default()).await?;
+    let _ = page.execute(DomStorageEnable::default()).await;
     let _ = page.execute(DebuggerEnable::default()).await;
 
     {
@@ -156,7 +199,7 @@ pub async fn run_cdp_recorder(
         }
     });
 
-    // === 2. 响应头监听 ===
+    // === 2. 响应头监听（同时补全 resource_type） ===
     let mut resp_stream = page.event_listener::<EventResponseReceived>().await?;
     let st = store.clone();
     let cb = notify.clone();
@@ -167,6 +210,7 @@ pub async fn run_cdp_recorder(
                 ev.response.status,
                 ev.response.mime_type.clone(),
                 serde_json::to_value(&ev.response.headers).ok(),
+                Some(format!("{:?}", ev.r#type)),
             );
             cb();
         }
@@ -227,13 +271,13 @@ pub async fn run_cdp_recorder(
         }
     });
 
-    // === 5. DOMStorage ===
+    // === 5. DOMStorage 实时事件监听（兼容 securityOrigin 为空时回退 storageKey） ===
     let mut ls_added = page.event_listener::<EventDomStorageItemAdded>().await?;
     let st = store.clone();
     let cb = notify.clone();
     tokio::spawn(async move {
         while let Some(ev) = ls_added.next().await {
-            let origin = ev.storage_id.security_origin.clone().unwrap_or_default();
+            let origin = resolve_storage_origin(&ev.storage_id);
             let mut w = st.write().unwrap();
             if ev.storage_id.is_local_storage {
                 w.mirrored_local_storage
@@ -260,7 +304,7 @@ pub async fn run_cdp_recorder(
     let cb = notify.clone();
     tokio::spawn(async move {
         while let Some(ev) = ls_updated.next().await {
-            let origin = ev.storage_id.security_origin.clone().unwrap_or_default();
+            let origin = resolve_storage_origin(&ev.storage_id);
             let mut w = st.write().unwrap();
             if ev.storage_id.is_local_storage {
                 w.mirrored_local_storage
@@ -287,7 +331,7 @@ pub async fn run_cdp_recorder(
     let cb = notify.clone();
     tokio::spawn(async move {
         while let Some(ev) = ls_removed.next().await {
-            let origin = ev.storage_id.security_origin.clone().unwrap_or_default();
+            let origin = resolve_storage_origin(&ev.storage_id);
             let mut w = st.write().unwrap();
             if ev.storage_id.is_local_storage {
                 if let Some(m) = w.mirrored_local_storage.get_mut(&origin) {
@@ -313,7 +357,7 @@ pub async fn run_cdp_recorder(
     let cb = notify.clone();
     tokio::spawn(async move {
         while let Some(ev) = ls_cleared.next().await {
-            let origin = ev.storage_id.security_origin.clone().unwrap_or_default();
+            let origin = resolve_storage_origin(&ev.storage_id);
             let mut w = st.write().unwrap();
             if ev.storage_id.is_local_storage {
                 w.mirrored_local_storage.remove(&origin);
@@ -332,48 +376,83 @@ pub async fn run_cdp_recorder(
         }
     });
 
+    // === 6. 监听页面加载完成，触发即时快照 ===
+    let mut load_stream = page.event_listener::<EventLoadEventFired>().await?;
+    let (load_tx, mut load_rx) = mpsc::channel::<()>(8);
+    tokio::spawn(async move {
+        while load_stream.next().await.is_some() {
+            let _ = load_tx.try_send(());
+        }
+    });
+
+    // 抓取全量 Cookies + 遍历所有已打开标签页的 localStorage 并合并到镜像表
     let capture_snapshot = || async {
-        let cookies = tokio::time::timeout(
+        let mut changed = false;
+
+        // 1) 全域名 Cookies (含 HttpOnly)
+        if let Ok(Ok(res)) = tokio::time::timeout(
             Duration::from_secs(2),
             page.execute(GetCookiesParams::default()),
         )
         .await
-        .ok()
-        .and_then(|r| r.ok())
-        .map(|r| serde_json::to_value(r.result.cookies).unwrap_or_default())
-        .unwrap_or(serde_json::Value::Null);
-
-        let ls = tokio::time::timeout(
-            Duration::from_secs(2),
-            page.evaluate("(() => ({ ...window.localStorage }))()"),
-        )
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .and_then(|r| r.into_value().ok())
-        .unwrap_or(serde_json::Value::Null);
-
-        let mut w = store.write().unwrap();
-        if !cookies.is_null() {
-            w.final_cookies = cookies;
+        {
+            if let Ok(val) = serde_json::to_value(res.result.cookies) {
+                let mut w = store.write().unwrap();
+                if w.final_cookies != val {
+                    w.final_cookies = val;
+                    changed = true;
+                }
+            }
         }
-        if !ls.is_null() {
-            w.final_page_local_storage = ls;
+
+        // 2) 遍历所有打开的 Tab 抓取 localStorage（解决多标签/跳转漏抓问题）
+        let pages_to_scan = match tokio::time::timeout(Duration::from_secs(1), browser.pages()).await
+        {
+            Ok(Ok(list)) if !list.is_empty() => list,
+            _ => vec![page.clone()],
+        };
+
+        for p in pages_to_scan {
+            if let Ok(Ok(eval_res)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                p.evaluate(READ_LOCAL_STORAGE_JS),
+            )
+            .await
+            {
+                if let Ok(json_str) = eval_res.into_value::<String>() {
+                    if !json_str.is_empty() {
+                        if let Ok(payload) = serde_json::from_str::<PageStoragePayload>(&json_str) {
+                            let mut w = store.write().unwrap();
+                            if w.sync_origin_local_storage(payload.origin, payload.items.clone()) {
+                                changed = true;
+                            }
+                            w.final_page_local_storage =
+                                serde_json::to_value(&payload.items).unwrap_or_default();
+                        }
+                    }
+                }
+            }
+        }
+
+        if changed {
+            notify();
         }
     };
 
-    // 启动后先抓一次初始快照，避免直接关浏览器后 Cookie 为空
-    let mut snapshot_ticker = tokio::time::interval(Duration::from_secs(8));
+    // 每 3 秒同步一次（兼顾 SPA 动态写入 + 页面既有键值），且页面加载完成立刻同步
+    let mut snapshot_ticker = tokio::time::interval(Duration::from_secs(3));
     snapshot_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut closed_by_browser = false;
 
-    // === 6. 响应控制命令 / 定时快照 / 浏览器关闭断连 ===
     loop {
         tokio::select! {
             _ = &mut cdp_closed_rx => {
                 closed_by_browser = true;
                 break;
+            }
+            Some(_) = load_rx.recv() => {
+                capture_snapshot().await;
             }
             _ = snapshot_ticker.tick() => {
                 capture_snapshot().await;

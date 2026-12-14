@@ -1144,15 +1144,7 @@ impl InspectorApp {
         let content = {
             let s = self.store.read().unwrap();
             match self.storage_sub_tab {
-                0 => {
-                    if s.mirrored_local_storage.is_empty() && !s.final_page_local_storage.is_null()
-                    {
-                        serde_json::to_string_pretty(&s.final_page_local_storage)
-                            .unwrap_or_default()
-                    } else {
-                        serde_json::to_string_pretty(&s.mirrored_local_storage).unwrap_or_default()
-                    }
-                }
+                0 => serde_json::to_string_pretty(&s.mirrored_local_storage).unwrap_or_default(),
                 1 => serde_json::to_string_pretty(&s.final_cookies).unwrap_or_default(),
                 2 => serde_json::to_string_pretty(&s.storage_timeline).unwrap_or_default(),
                 _ => serde_json::to_string_pretty(&s.websocket_frames).unwrap_or_default(),
@@ -1244,7 +1236,7 @@ impl Render for InspectorApp {
                 .iter()
                 .filter(|r| {
                     r.matches_query(&self.search_query)
-                        && (!self.only_xhr || matches!(r.resource_type.as_str(), "XHR" | "Fetch"))
+                        && (!self.only_xhr || r.is_xhr_or_fetch())
                         && (!self.hide_static || !r.is_static_asset())
                 })
                 .cloned()
