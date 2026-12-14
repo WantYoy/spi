@@ -27,6 +27,15 @@ struct PageStoragePayload {
     items: HashMap<String, String>,
 }
 
+#[derive(Deserialize)]
+struct JsCookieWritePayload {
+    api: String,
+    raw: String,
+    #[serde(rename = "pageUrl")]
+    page_url: String,
+    stack: String,
+}
+
 const READ_LOCAL_STORAGE_JS: &str = r#"(() => {
     try {
         const origin = window.location.origin;
@@ -44,6 +53,59 @@ const READ_LOCAL_STORAGE_JS: &str = r#"(() => {
         return '';
     }
 })()"#;
+
+/// 在页面任何 JS 执行前注入：拦截 document.cookie 和 cookieStore.set，捕获精确调用栈
+const COOKIE_WRITE_HOOK_JS: &str = r#"(() => {
+    try {
+        const report = window.__cdp_cookie_write;
+        if (typeof report !== 'function') return;
+        try { delete window.__cdp_cookie_write; } catch (_) {}
+
+        const send = (api, raw) => {
+            try {
+                const stack = (new Error()).stack || '';
+                report(JSON.stringify({
+                    api,
+                    raw: String(raw),
+                    pageUrl: String(location.href || ''),
+                    stack
+                }));
+            } catch (_) {}
+        };
+
+        const proto = Document.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'cookie')
+            || (typeof HTMLDocument !== 'undefined' && Object.getOwnPropertyDescriptor(HTMLDocument.prototype, 'cookie'));
+
+        if (desc && desc.configurable && typeof desc.set === 'function' && typeof desc.get === 'function') {
+            Object.defineProperty(proto, 'cookie', {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    return desc.get.call(this);
+                },
+                set(val) {
+                    send('document.cookie', val);
+                    return desc.set.call(this, val);
+                }
+            });
+        }
+
+        if (window.cookieStore && typeof window.cookieStore.set === 'function') {
+            const origSet = window.cookieStore.set.bind(window.cookieStore);
+            window.cookieStore.set = function(...args) {
+                try {
+                    const first = args[0];
+                    const raw = typeof first === 'string'
+                        ? (first + '=' + (args[1] ?? ''))
+                        : (first && first.name ? (first.name + '=' + (first.value ?? '')) : '');
+                    if (raw) send('cookieStore.set', raw);
+                } catch (_) {}
+                return origSet(...args);
+            };
+        }
+    } catch (_) {}
+})();"#;
 
 fn try_parse_http_json(buf: &[u8]) -> Option<Value> {
     let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
@@ -183,7 +245,6 @@ impl CdpClient {
     }
 }
 
-/// 跟踪已附着的 Target / Session（支持主页面、新标签、跨域 iframe、Web Worker、Service Worker）
 struct SessionTracker {
     attached_sessions: RwLock<HashSet<String>>,
     attached_targets: RwLock<HashSet<String>>,
@@ -202,7 +263,6 @@ impl SessionTracker {
     }
 }
 
-/// 为每一个新附着的 Target Session（page / iframe / worker / service_worker / shared_worker）初始化抓包监听
 fn setup_attached_session(
     cdp: CdpClient,
     tracker: Arc<SessionTracker>,
@@ -229,7 +289,6 @@ fn setup_attached_session(
         );
 
         if is_network_target {
-            // 1. 开启 Network 域并禁用缓存
             let _ = cdp
                 .send(
                     Some(sid),
@@ -248,7 +307,6 @@ fn setup_attached_session(
                 )
                 .await;
 
-            // 2. 开启 Fetch Response 阶段拦截（在浏览器网络进程直接读取响应体，100% 解决 403/跳转文档丢 Body）
             if is_frame_or_page {
                 let _ = cdp
                     .send(
@@ -266,7 +324,7 @@ fn setup_attached_session(
                     )
                     .await;
 
-                // 递归自动附着子级 iframe 和 dedicated Web Worker（如 Cloudflare blob Worker）
+                // 递归自动附着子 iframe 与 Web Worker
                 let _ = cdp
                     .send(
                         Some(sid),
@@ -278,21 +336,41 @@ fn setup_attached_session(
                         }),
                     )
                     .await;
+
+                // 挂载 JS document.cookie / cookieStore.set 写入溯源 Hook
+                let _ = cdp.send(Some(sid), "Runtime.enable", json!({})).await;
+                let _ = cdp
+                    .send(
+                        Some(sid),
+                        "Runtime.addBinding",
+                        json!({ "name": "__cdp_cookie_write" }),
+                    )
+                    .await;
+                let _ = cdp.send(Some(sid), "Page.enable", json!({})).await;
+                let _ = cdp
+                    .send(
+                        Some(sid),
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({ "source": COOKIE_WRITE_HOOK_JS }),
+                    )
+                    .await;
             }
         }
 
         if is_page {
-            let _ = cdp.send(Some(sid), "Page.enable", json!({})).await;
             let _ = cdp.send(Some(sid), "DOMStorage.enable", json!({})).await;
             let _ = cdp.send(Some(sid), "Debugger.enable", json!({})).await;
 
-            tracker.page_sessions.write().unwrap().push(session_id.clone());
+            tracker
+                .page_sessions
+                .write()
+                .unwrap()
+                .push(session_id.clone());
             if let Some(tx) = tracker.first_page_tx.lock().unwrap().take() {
                 let _ = tx.send(session_id.clone());
             }
         }
 
-        // 无论上面哪一步是否报错，必须放行处于等待状态的 Target，绝不卡死网页或 Worker！
         if waiting_for_debugger {
             let _ = cdp
                 .send(Some(sid), "Runtime.runIfWaitingForDebugger", json!({}))
@@ -316,7 +394,6 @@ fn resolve_storage_origin(storage_id: &Value) -> String {
     "(unknown)".to_string()
 }
 
-/// 统一分发所有 Target Session 的 CDP 事件
 #[allow(clippy::too_many_arguments)]
 fn dispatch_event(
     cdp: &CdpClient,
@@ -329,7 +406,6 @@ fn dispatch_event(
     params: Value,
 ) {
     match method {
-        // === Target 生命周期：自动附着所有 Page / Iframe / Worker / ServiceWorker ===
         "Target.attachedToTarget" => {
             let sid = params["sessionId"].as_str().unwrap_or("").to_string();
             let tid = params["targetInfo"]["targetId"]
@@ -348,15 +424,10 @@ fn dispatch_event(
         "Target.detachedFromTarget" => {
             if let Some(sid) = params["sessionId"].as_str() {
                 tracker.attached_sessions.write().unwrap().remove(sid);
-                tracker
-                    .page_sessions
-                    .write()
-                    .unwrap()
-                    .retain(|s| s != sid);
+                tracker.page_sessions.write().unwrap().retain(|s| s != sid);
             }
         }
 
-        // === 1. 请求发出（含重定向响应回填 + POST Payload 拉取） ===
         "Network.requestWillBeSent" => {
             let Some(req_id) = params["requestId"].as_str() else {
                 return;
@@ -364,7 +435,6 @@ fn dispatch_event(
             let req_id_str = req_id.to_string();
             let rtype = params["type"].as_str().unwrap_or("").to_string();
 
-            // 如果是 301/302/307/308 重定向，先回填上一跳的状态码和响应头
             if let Some(redir) = params.get("redirectResponse").filter(|v| v.is_object()) {
                 let status = redir["status"].as_i64().unwrap_or(302);
                 let mime = redir["mimeType"].as_str().unwrap_or("").to_string();
@@ -401,7 +471,6 @@ fn dispatch_event(
             store.write().unwrap().push_request(rec);
             notify();
 
-            // 如果包含大 POST 数据且未内联，向发起该请求的 exact sessionId 异步拉取
             if has_post && inline_post.is_none() {
                 let cdp_p = cdp.clone();
                 let st_p = store.clone();
@@ -427,7 +496,6 @@ fn dispatch_event(
             }
         }
 
-        // === 2. 响应头到达 ===
         "Network.responseReceived" => {
             let Some(req_id) = params["requestId"].as_str() else {
                 return;
@@ -444,7 +512,6 @@ fn dispatch_event(
             notify();
         }
 
-        // === 3. 完整敏感头（真实 Cookie 请求头 & Set-Cookie 响应头） ===
         "Network.requestWillBeSentExtraInfo" => {
             if let (Some(req_id), Some(headers)) =
                 (params["requestId"].as_str(), params.get("headers"))
@@ -470,7 +537,6 @@ fn dispatch_event(
             }
         }
 
-        // === 4. Fetch Response 阶段主力拉取响应体（100% 拿 403/跳转文档/XHR/JS Body） ===
         "Fetch.requestPaused" => {
             let Some(fetch_req_id) = params["requestId"].as_str().map(|s| s.to_string()) else {
                 return;
@@ -535,7 +601,6 @@ fn dispatch_event(
                     }
                 }
 
-                // 必须放行，保证页面与 Worker 绝不卡死
                 if cdp_f
                     .send(
                         sid_f.as_deref(),
@@ -556,7 +621,6 @@ fn dispatch_event(
             });
         }
 
-        // === 5. LoadingFinished 并发兜底（精准发给 Worker / ServiceWorker / Page 各自 session） ===
         "Network.loadingFinished" => {
             let Some(req_id) = params["requestId"].as_str() else {
                 return;
@@ -592,7 +656,6 @@ fn dispatch_event(
             });
         }
 
-        // === 6. 请求失败 / 取消 ===
         "Network.loadingFailed" => {
             if let Some(req_id) = params["requestId"].as_str() {
                 let err_text = params["errorText"].as_str().unwrap_or("").to_string();
@@ -605,7 +668,6 @@ fn dispatch_event(
             }
         }
 
-        // === 7. WebSocket 帧 ===
         "Network.webSocketFrameSent" | "Network.webSocketFrameReceived" => {
             let direction = if method.ends_with("Sent") {
                 "sent"
@@ -626,7 +688,6 @@ fn dispatch_event(
             notify();
         }
 
-        // === 8. DOMStorage 变动监听 ===
         "DOMStorage.domStorageItemAdded" => {
             let sid_obj = &params["storageId"];
             let is_ls = sid_obj["isLocalStorage"].as_bool().unwrap_or(false);
@@ -722,9 +783,25 @@ fn dispatch_event(
             notify();
         }
 
-        // === 9. 页面加载完成 -> 立刻触发一次全量 Cookie / localStorage 快照 ===
         "Page.loadEventFired" => {
             let _ = load_tx.try_send(());
+        }
+
+        // 接收 JS document.cookie / cookieStore.set 写入回传
+        "Runtime.bindingCalled" => {
+            if params["name"].as_str() == Some("__cdp_cookie_write") {
+                if let Some(payload_str) = params["payload"].as_str() {
+                    if let Ok(p) = serde_json::from_str::<JsCookieWritePayload>(payload_str) {
+                        store.write().unwrap().record_js_cookie_write(
+                            p.api,
+                            p.page_url,
+                            p.raw,
+                            p.stack,
+                        );
+                        notify();
+                    }
+                }
+            }
         }
 
         _ => {}
@@ -748,7 +825,6 @@ pub async fn run_cdp_recorder(
 
     let ws_url = fetch_browser_ws_url(port, 15).await?;
 
-    // 取消单条 WebSocket 消息 64MB 限制，避免大 JS/JSON 响应体断开连接
     let ws_cfg = WebSocketConfig::default()
         .max_message_size(None)
         .max_frame_size(None);
@@ -766,7 +842,6 @@ pub async fn run_cdp_recorder(
         pending: pending.clone(),
     };
 
-    // WebSocket 写入任务
     tokio::spawn(async move {
         while let Some(text) = ws_rx.recv().await {
             if ws_sink.send(Message::text(text)).await.is_err() {
@@ -780,7 +855,6 @@ pub async fn run_cdp_recorder(
     let (load_tx, mut load_rx) = mpsc::channel::<()>(8);
     let (cdp_closed_tx, mut cdp_closed_rx) = oneshot::channel::<()>();
 
-    // WebSocket 读取与事件路由任务
     {
         let cdp_r = cdp.clone();
         let tracker_r = tracker.clone();
@@ -818,13 +892,11 @@ pub async fn run_cdp_recorder(
                     break;
                 }
             }
-            // WebSocket 断开：唤醒所有挂起的 RPC 并通知主循环自动停止录制
             pending_r.lock().unwrap().clear();
             let _ = cdp_closed_tx.send(());
         });
     }
 
-    // 1. 开启浏览器级自动附着（自动捕获所有主页面、新标签、跨域 iframe、Web Worker、Service Worker）
     let _ = cdp
         .send(
             None,
@@ -844,7 +916,6 @@ pub async fn run_cdp_recorder(
         )
         .await;
 
-    // 2. 兜底附着已经存在的页面/Worker Target（兼容 WebView2 及部分版本 Chrome）
     if let Ok(targets_res) = cdp.send(None, "Target.getTargets", json!({})).await {
         if let Some(infos) = targets_res["targetInfos"].as_array() {
             for info in infos {
@@ -881,7 +952,6 @@ pub async fn run_cdp_recorder(
         }
     }
 
-    // 3. 等待主页面的 Network / Fetch / Page / DOMStorage 全部初始化完成
     let main_page_sid = tokio::time::timeout(Duration::from_secs(10), first_page_rx)
         .await
         .map_err(|_| "等待主页面 Target 附着超时")?
@@ -894,7 +964,6 @@ pub async fn run_cdp_recorder(
     }
     notify();
 
-    // 4. 所有监听彻底就绪后再导航到目标 URL（100% 捕获首包 403 / 5s 盾 HTML / Set-Cookie）
     let trimmed_url = target_url.trim();
     if !trimmed_url.is_empty() && trimmed_url != "about:blank" {
         let nav_url = if trimmed_url.contains("://") {
@@ -911,7 +980,6 @@ pub async fn run_cdp_recorder(
             .await;
     }
 
-    // 抓取全域名 Cookies（浏览器根 session 一次全拿）+ 遍历所有打开的 Page 标签抓取 localStorage
     let capture_snapshot = || async {
         let mut changed = false;
 

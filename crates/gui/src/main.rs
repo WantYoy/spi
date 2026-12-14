@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -13,7 +13,7 @@ use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
 use gpui_kit::*;
 
 use inspector_core::{
@@ -21,7 +21,7 @@ use inspector_core::{
         kill_browser_process, pick_free_port, reset_profile_dir, spawn_system_browser, LaunchEngine,
     },
     recorder::{run_cdp_recorder, RecorderCmd},
-    store::{new_shared_store, NetworkRecord, SharedStore},
+    store::{new_shared_store, CookieEntry, CookieOrigin, NetworkRecord, SharedStore},
 };
 use tokio::sync::mpsc;
 
@@ -136,6 +136,13 @@ fn truncate_preview(content: &str) -> String {
     )
 }
 
+fn format_cookie_expires(expires: Option<f64>) -> String {
+    match expires {
+        Some(ts) => format!("expires={:.0}", ts),
+        None => "Session".to_string(),
+    }
+}
+
 struct InspectorApp {
     rt: tokio::runtime::Runtime,
     store: SharedStore,
@@ -157,10 +164,12 @@ struct InspectorApp {
     hide_static: bool,
     selected_seq: Option<u64>,
     context_seq: Option<u64>,
+    /// 当前在 Cookie 表格中选中的 (domain, name)
+    selected_cookie: Option<(String, String)>,
 
     /// 0: Headers & 概览, 1: Payload, 2: Response, 3: JS 调用栈, 4: Storage/Cookies/WS
     detail_tab: usize,
-    /// 0: localStorage, 1: Cookies, 2: Timeline, 3: WebSocket
+    /// 0: localStorage, 1: Cookies 表格, 2: Timeline, 3: WebSocket
     storage_sub_tab: usize,
 }
 
@@ -178,7 +187,6 @@ impl InspectorApp {
             InputState::new(window, cx).placeholder("搜索 #ID / URL / Method / 状态码 / Body...")
         });
 
-        // 订阅搜索框实时输入
         let sub_search = cx.subscribe(&search_input, |this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.search_query = state.read(cx).value().to_string();
@@ -186,7 +194,6 @@ impl InspectorApp {
             }
         });
 
-        // URL 输入框按回车直接开始录制
         let sub_url = cx.subscribe_in(&url_input, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) && this.browser_child.is_none() {
                 this.start_session(cx);
@@ -196,7 +203,6 @@ impl InspectorApp {
         let store = new_shared_store();
         let data_version = Arc::new(AtomicU64::new(0));
 
-        // 轻量后台轮询任务：合并高频抓包刷新 + 自动检测浏览器关闭停录
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
                 cx.background_executor()
@@ -206,14 +212,12 @@ impl InspectorApp {
                 let alive = this.update(cx, |this, cx| {
                     let mut changed = false;
 
-                    // 1. 检查数据版本号是否有更新
                     let cur_v = this.data_version.load(Ordering::Relaxed);
                     if cur_v != this.last_seen_version {
                         this.last_seen_version = cur_v;
                         changed = true;
                     }
 
-                    // 2. 检查浏览器子进程是否已由用户主动关闭
                     let mut exited = false;
                     if let Some(child) = this.browser_child.as_mut() {
                         if let Ok(Some(_)) = child.try_wait() {
@@ -263,8 +267,9 @@ impl InspectorApp {
             hide_static: true,
             selected_seq: None,
             context_seq: None,
+            selected_cookie: None,
             detail_tab: 0,
-            storage_sub_tab: 0,
+            storage_sub_tab: 1,
         }
     }
 
@@ -285,6 +290,7 @@ impl InspectorApp {
         let port = pick_free_port(0);
         let (cmd_tx, cmd_rx) = mpsc::channel::<RecorderCmd>(16);
 
+        // 先以 about:blank 启动，等全部 CDP 监听和 JS Hook 就绪后再由 CDP 导航，保证首包 0 遗漏
         let child_res = match self.engine {
             LaunchEngine::SystemNormal => {
                 spawn_system_browser("about:blank", port, &self.profile_dir, false, None)
@@ -354,13 +360,44 @@ impl InspectorApp {
         cx.notify();
     }
 
+    fn reset_browser_env(&mut self, cx: &mut Context<Self>) {
+        self.stop_session(cx);
+        self.selected_cookie = None;
+
+        {
+            let mut w = self.store.write().unwrap();
+            w.clear_storage_snapshots();
+            w.status_text = "正在重置浏览器环境（清空 Cookie / Storage / 缓存）...".into();
+        }
+        cx.notify();
+
+        let profile_dir = self.profile_dir.clone();
+        let store = self.store.clone();
+        let ver = self.data_version.clone();
+
+        std::thread::spawn(move || {
+            let res = reset_profile_dir(&profile_dir);
+            let mut w = store.write().unwrap();
+            match res {
+                Ok(_) => {
+                    w.status_text =
+                        "浏览器已恢复至初始状态（Cookie/Storage/缓存已清空），可重新开始录制"
+                            .into();
+                }
+                Err(e) => {
+                    w.status_text = format!("重置失败: {e}");
+                }
+            }
+            ver.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+
     fn export_json(&mut self, cx: &mut Context<Self>) {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.try_send(RecorderCmd::SnapshotNow);
         }
         let store = self.store.clone();
         let ver = self.data_version.clone();
-        // 在后台线程弹出系统文件保存框，避免阻塞 GPUI 渲染线程
         std::thread::spawn(move || {
             if let Some(path) = rfd::FileDialog::new()
                 .set_file_name("session_dump.json")
@@ -384,6 +421,35 @@ impl InspectorApp {
         cx.notify();
     }
 
+    /// 跳转到指定请求 #ID 及目标 Tab（0 = Headers & 概览，2 = Response Body）
+    fn jump_to_request(&mut self, seq: u64, tab: usize, cx: &mut Context<Self>) {
+        let hidden_by_filter = {
+            let s = self.store.read().unwrap();
+            s.network.iter().find(|r| r.seq == seq).map(|r| {
+                let miss_xhr = self.only_xhr && !r.is_xhr_or_fetch();
+                let miss_static = self.hide_static && r.is_static_asset();
+                let miss_query = !r.matches_query(&self.search_query);
+                (miss_xhr, miss_static, miss_query)
+            })
+        };
+        if let Some((miss_xhr, miss_static, miss_query)) = hidden_by_filter {
+            if miss_xhr {
+                self.only_xhr = false;
+            }
+            if miss_static {
+                self.hide_static = false;
+            }
+            if miss_query {
+                self.search_query.clear();
+            }
+        }
+
+        self.selected_seq = Some(seq);
+        self.detail_tab = tab;
+        self.store.write().unwrap().status_text = format!("已定位到 Cookie 来源请求 #{seq}");
+        cx.notify();
+    }
+
     fn active_context_record(&self) -> Option<NetworkRecord> {
         let seq = self.context_seq.or(self.selected_seq)?;
         self.store
@@ -395,7 +461,6 @@ impl InspectorApp {
             .cloned()
     }
 
-    // === 右键菜单动作处理器 ===
     fn on_ctx_delete_req(&mut self, _: &CtxDeleteReq, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(seq) = self.context_seq.or(self.selected_seq) {
             self.store.write().unwrap().remove_by_seq(seq);
@@ -463,7 +528,6 @@ impl InspectorApp {
         }
     }
 
-    // === 渲染顶部工具栏 ===
     fn render_toolbar(
         &self,
         is_rec: bool,
@@ -480,13 +544,11 @@ impl InspectorApp {
             .px_3()
             .py_2()
             .gap_2()
-            // 第一行：状态灯 + URL + 引擎切换 + 录制/导出
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .gap_2()
-                    // 状态指示灯
                     .child(
                         div()
                             .w(px(9.))
@@ -495,16 +557,13 @@ impl InspectorApp {
                             .flex_shrink_0()
                             .bg(if is_rec { c_green() } else { c_muted() }),
                     )
-                    // URL 输入框
                     .child(
                         div()
-                            .w(px(340.))
+                            .w(px(320.))
                             .flex_shrink_0()
                             .child(Input::new(&self.url_input).small()),
                     )
-                    // 浏览器引擎分段选择器
                     .child(self.render_engine_selector(cx))
-                    // 开始 / 停止按钮
                     .child(if !running {
                         Button::new("btn-start")
                             .primary()
@@ -550,20 +609,23 @@ impl InspectorApp {
                             .label("重置环境")
                             .on_click(cx.listener(|this, _, _, cx| this.reset_browser_env(cx))),
                     )
-                    // 右侧状态提示（自动截断，不撑破布局）
                     .child(
-                        div().flex_1().min_w_0().flex().justify_end().child(
-                            div()
-                                .text_xs()
-                                .text_color(if is_rec { c_green() } else { c_muted() })
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(status_text),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_rec { c_green() } else { c_muted() })
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(status_text),
+                            ),
                     ),
             )
-            // 第二行：搜索框 + 勾选过滤 + 批量清理
             .child(
                 h_flex()
                     .w_full()
@@ -630,6 +692,7 @@ impl InspectorApp {
                                         this.store.write().unwrap().clear_all();
                                         this.selected_seq = None;
                                         this.context_seq = None;
+                                        this.selected_cookie = None;
                                         cx.notify();
                                     })),
                             ),
@@ -681,7 +744,6 @@ impl InspectorApp {
         group
     }
 
-    // === 渲染左侧虚拟化请求列表（带 #ID 和右键菜单） ===
     fn render_request_list(
         &self,
         filtered: Arc<Vec<NetworkRecord>>,
@@ -697,7 +759,6 @@ impl InspectorApp {
             .bg(c_bg_app())
             .border_r_1()
             .border_color(c_border())
-            // 表头
             .child(
                 h_flex()
                     .w_full()
@@ -713,7 +774,7 @@ impl InspectorApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(div().w(px(44.)).flex_shrink_0().child("ID"))
                     .child(div().w(px(50.)).flex_shrink_0().child("方法"))
-                    .child(div().w(px(38.)).flex_shrink_0().child("状态"))
+                    .child(div().w(px(42.)).flex_shrink_0().child("状态"))
                     .child(div().w(px(44.)).flex_shrink_0().child("类型"))
                     .child(
                         div()
@@ -725,7 +786,6 @@ impl InspectorApp {
                             .child(format!("请求路径 ({count} / {total} · 右键操作)")),
                     ),
             )
-            // 列表主体
             .child(if count == 0 {
                 div()
                     .flex_1()
@@ -788,14 +848,15 @@ impl InspectorApp {
                                         }
                                     })
                                     .cursor_pointer()
-                                    // 左键单击选中并展示详情
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.selected_seq = Some(seq);
                                         this.context_seq = Some(seq);
+                                        if this.detail_tab == 4 {
+                                            this.detail_tab = 0;
+                                        }
                                         window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     }))
-                                    // 右键单击立刻锁定目标行并聚焦以响应菜单 Action
                                     .on_mouse_down(
                                         MouseButton::Right,
                                         cx.listener(move |this, _, window, cx| {
@@ -805,7 +866,6 @@ impl InspectorApp {
                                             cx.notify();
                                         }),
                                     )
-                                    // 原生 GPUI 右键上下文菜单
                                     .context_menu(move |menu, _, _| {
                                         let mut m = menu
                                             .label(format!("请求 #{seq}"))
@@ -827,11 +887,13 @@ impl InspectorApp {
                                             .menu("复制完整 URL", Box::new(CtxCopyUrl))
                                             .menu("复制为 cURL", Box::new(CtxCopyCurl));
                                         if has_body {
-                                            m = m.menu("复制 Response Body", Box::new(CtxCopyBody));
+                                            m = m.menu(
+                                                "复制 Response Body",
+                                                Box::new(CtxCopyBody),
+                                            );
                                         }
                                         m
                                     })
-                                    // #ID 列
                                     .child(
                                         div()
                                             .w(px(44.))
@@ -840,7 +902,6 @@ impl InspectorApp {
                                             .text_color(c_muted())
                                             .child(format!("#{seq}")),
                                     )
-                                    // Method 列
                                     .child(
                                         div()
                                             .w(px(50.))
@@ -850,16 +911,14 @@ impl InspectorApp {
                                             .text_color(m_color)
                                             .child(rec.method.clone()),
                                     )
-                                    // 状态码列
                                     .child(
                                         div()
-                                            .w(px(38.))
+                                            .w(px(42.))
                                             .flex_shrink_0()
                                             .text_xs()
                                             .text_color(st_color)
                                             .child(st_text),
                                     )
-                                    // 资源类型列
                                     .child(
                                         div()
                                             .w(px(44.))
@@ -868,7 +927,6 @@ impl InspectorApp {
                                             .text_color(c_muted())
                                             .child(rec.short_type().to_string()),
                                     )
-                                    // URL 列（强制 min_w_0 + 截断，彻底杜绝挤爆布局）
                                     .child(
                                         div()
                                             .flex_1()
@@ -891,7 +949,6 @@ impl InspectorApp {
             })
     }
 
-    // === 渲染右侧详情面板 ===
     fn render_detail_panel(
         &self,
         selected: Option<NetworkRecord>,
@@ -901,7 +958,6 @@ impl InspectorApp {
             .size_full()
             .min_w_0()
             .bg(c_bg_toolbar())
-            // 顶部 TabBar
             .child(
                 div()
                     .w_full()
@@ -928,7 +984,6 @@ impl InspectorApp {
                             })),
                     ),
             )
-            // 详情内容区
             .child(if self.detail_tab == 4 {
                 self.render_storage_view(cx).into_any_element()
             } else if let Some(rec) = selected {
@@ -967,13 +1022,76 @@ impl InspectorApp {
         let curl_for_copy = rec.to_curl();
         let seq = rec.seq;
 
+        let mut summary_row = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c_muted())
+                    .child(format!("#{seq}")),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(c_bg_app())
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(method_color(&rec.method))
+                    .child(rec.method.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(st_color)
+                    .child(st_text),
+            );
+
+        if let Some(err) = &rec.error_text {
+            summary_row = summary_row.child(div().text_xs().text_color(c_red()).child(err.clone()));
+        }
+
+        if let Some(mime) = &rec.mime_type {
+            summary_row =
+                summary_row.child(div().text_xs().text_color(c_muted()).child(mime.clone()));
+        }
+
+        summary_row = summary_row
+            .child(div().flex_1())
+            .child(
+                Button::new("btn-copy-url")
+                    .outline()
+                    .xsmall()
+                    .label("复制 URL")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url_for_copy.clone()));
+                        this.store.write().unwrap().status_text = format!("已复制 #{seq} 的 URL");
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("btn-copy-curl")
+                    .outline()
+                    .xsmall()
+                    .label("复制 cURL")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(curl_for_copy.clone()));
+                        this.store.write().unwrap().status_text = format!("已复制 #{seq} 的 cURL");
+                        cx.notify();
+                    })),
+            );
+
         v_flex()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .p_3()
             .gap_3()
-            // 顶部请求摘要卡片
             .child(
                 v_flex()
                     .w_full()
@@ -983,72 +1101,7 @@ impl InspectorApp {
                     .rounded(px(8.))
                     .p_3()
                     .gap_2()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(c_muted())
-                                    .child(format!("#{seq}")),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .bg(c_bg_app())
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(method_color(&rec.method))
-                                    .child(rec.method.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(st_color)
-                                    .child(st_text),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c_muted())
-                                    .child(rec.mime_type.clone().unwrap_or_default()),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("btn-copy-url")
-                                    .outline()
-                                    .xsmall()
-                                    .label("复制 URL")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            url_for_copy.clone(),
-                                        ));
-                                        this.store.write().unwrap().status_text =
-                                            format!("已复制 #{seq} 的 URL");
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("btn-copy-curl")
-                                    .outline()
-                                    .xsmall()
-                                    .label("复制 cURL")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            curl_for_copy.clone(),
-                                        ));
-                                        this.store.write().unwrap().status_text =
-                                            format!("已复制 #{seq} 的 cURL");
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
+                    .child(summary_row)
                     .child(
                         div()
                             .w_full()
@@ -1057,7 +1110,6 @@ impl InspectorApp {
                             .child(rec.url.clone()),
                     ),
             )
-            // 可滚动内容体
             .child(
                 div()
                     .id(("detail-body-scroll", seq))
@@ -1162,7 +1214,7 @@ impl InspectorApp {
     }
 
     fn render_storage_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = {
+        let copy_json = {
             let s = self.store.read().unwrap();
             match self.storage_sub_tab {
                 0 => serde_json::to_string_pretty(&s.mirrored_local_storage).unwrap_or_default(),
@@ -1171,11 +1223,12 @@ impl InspectorApp {
                 _ => serde_json::to_string_pretty(&s.websocket_frames).unwrap_or_default(),
             }
         };
-        let copy_val = content.clone();
+        let copy_val = copy_json.clone();
 
         v_flex()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .p_3()
             .gap_3()
             .child(
@@ -1204,16 +1257,18 @@ impl InspectorApp {
                         Button::new("btn-copy-storage")
                             .outline()
                             .xsmall()
-                            .label("复制全部")
+                            .label("复制 JSON")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
                                 this.store.write().unwrap().status_text =
-                                    "已复制 Storage / Cookie 数据".into();
+                                    "已复制 Storage / Cookie JSON".into();
                                 cx.notify();
                             })),
                     ),
             )
-            .child(
+            .child(if self.storage_sub_tab == 1 {
+                self.render_cookies_table_view(cx).into_any_element()
+            } else {
                 div()
                     .id(("storage-scroll", self.storage_sub_tab))
                     .flex_1()
@@ -1230,41 +1285,534 @@ impl InspectorApp {
                             .p_3()
                             .text_xs()
                             .text_color(c_text())
-                            .child(truncate_preview(&content)),
-                    ),
-            )
+                            .child(truncate_preview(&copy_json)),
+                    )
+                    .into_any_element()
+            })
     }
 
-    fn reset_browser_env(&mut self, cx: &mut Context<Self>) {
-        // 先停录并彻底杀掉正在运行的浏览器进程树，释放文件锁
-        self.stop_session(cx);
-
-        {
-            let mut w = self.store.write().unwrap();
-            w.clear_storage_snapshots();
-            w.status_text = "正在重置浏览器环境（清空 Cookie / Storage / 缓存）...".into();
+    /// 交互式 Cookie 表格 + 底部来源溯源与一键跳转面板
+    fn render_cookies_table_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        struct CookieRowData {
+            entry: CookieEntry,
+            has_origins: bool,
+            badge_text: String,
+            badge_color: Hsla,
+            quick_jump: Option<(u64, usize)>,
         }
-        cx.notify();
 
-        let profile_dir = self.profile_dir.clone();
-        let store = self.store.clone();
-        let ver = self.data_version.clone();
+        let (rows, selected_row): (
+            Vec<CookieRowData>,
+            Option<(CookieEntry, Vec<(CookieOrigin, Option<u64>)>)>,
+        ) = {
+            let s = self.store.read().unwrap();
+            let cookies = s.parsed_cookies();
+            let mut out = Vec::with_capacity(cookies.len());
+            let mut sel_detail = None;
 
-        std::thread::spawn(move || {
-            let res = reset_profile_dir(&profile_dir);
-            let mut w = store.write().unwrap();
-            match res {
-                Ok(_) => {
-                    w.status_text =
-                        "浏览器已恢复至初始状态（Cookie/Storage/缓存已清空），可重新开始录制"
-                            .into();
+            for entry in cookies {
+                let origins = s.find_cookie_origins(&entry.name, &entry.domain);
+                let (badge_text, badge_color, quick_jump) = match origins.last() {
+                    Some(CookieOrigin::ServerSetCookie { seq, .. }) => {
+                        (format!("服务端 #{seq} →"), c_green(), Some((*seq, 0)))
+                    }
+                    Some(CookieOrigin::JsWrite {
+                        script_url, line, ..
+                    }) => {
+                        let short_js = script_url
+                            .as_deref()
+                            .and_then(|u| u.rsplit('/').next())
+                            .map(|f| f.split('?').next().unwrap_or(f))
+                            .unwrap_or("inline");
+                        let label = match line {
+                            Some(l) => format!("JS · {short_js}:{l}"),
+                            None => format!("JS · {short_js}"),
+                        };
+                        let js_seq = script_url
+                            .as_deref()
+                            .and_then(|u| s.find_seq_by_script_url(u))
+                            .map(|seq| (seq, 2));
+                        (label, c_orange(), js_seq)
+                    }
+                    None => ("历史缓存 / 未知".into(), c_muted(), None),
+                };
+
+                if self.selected_cookie.as_ref()
+                    == Some(&(entry.domain.clone(), entry.name.clone()))
+                {
+                    let enriched = origins
+                        .iter()
+                        .map(|o| {
+                            let seq_opt = match o {
+                                CookieOrigin::ServerSetCookie { seq, .. } => Some(*seq),
+                                CookieOrigin::JsWrite { script_url, .. } => script_url
+                                    .as_deref()
+                                    .and_then(|u| s.find_seq_by_script_url(u)),
+                            };
+                            (o.clone(), seq_opt)
+                        })
+                        .collect();
+                    sel_detail = Some((entry.clone(), enriched));
                 }
-                Err(e) => {
-                    w.status_text = format!("重置失败: {e}");
+
+                out.push(CookieRowData {
+                    entry,
+                    has_origins: !origins.is_empty(),
+                    badge_text,
+                    badge_color,
+                    quick_jump,
+                });
+            }
+            (out, sel_detail)
+        };
+
+        let mut table_body = v_flex().w_full();
+        if rows.is_empty() {
+            table_body = table_body.py_8().items_center().child(
+                div()
+                    .text_xs()
+                    .text_color(c_muted())
+                    .child("暂无 Cookie（录制开始后自动实时同步，也可点击顶部「刷新 Cookie/LS」）"),
+            );
+        } else {
+            for (idx, row) in rows.into_iter().enumerate() {
+                let key = (row.entry.domain.clone(), row.entry.name.clone());
+                let is_selected = self.selected_cookie.as_ref() == Some(&key);
+                let row_bg = if is_selected {
+                    c_bg_row_selected()
+                } else if idx % 2 == 1 {
+                    c_bg_row_alt()
+                } else {
+                    c_bg_app()
+                };
+
+                let mut flags = Vec::new();
+                if row.entry.http_only {
+                    flags.push("HttpOnly");
+                }
+                if row.entry.secure {
+                    flags.push("Secure");
+                }
+                if !row.entry.same_site.is_empty() {
+                    flags.push(row.entry.same_site.as_str());
+                }
+                let flags_str = if flags.is_empty() {
+                    "-".to_string()
+                } else {
+                    flags.join(" · ")
+                };
+
+                let key_click = key.clone();
+                let key_badge = key.clone();
+                let jump = row.quick_jump;
+                let has_origins = row.has_origins;
+
+                table_body = table_body.child(
+                    h_flex()
+                        .id(("cookie-row", idx))
+                        .w_full()
+                        .h(px(32.))
+                        .px_3()
+                        .gap_2()
+                        .items_center()
+                        .bg(row_bg)
+                        .border_l(px(3.))
+                        .border_color(if is_selected {
+                            c_accent()
+                        } else {
+                            transparent_black()
+                        })
+                        .hover(|s| {
+                            if is_selected {
+                                s.bg(c_bg_row_selected())
+                            } else {
+                                s.bg(c_bg_row_hover())
+                            }
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_cookie = Some(key_click.clone());
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(145.))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c_accent())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(row.entry.name),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(c_text())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(row.entry.value),
+                        )
+                        .child(
+                            div()
+                                .w(px(140.))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(c_muted())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(row.entry.domain),
+                        )
+                        .child(
+                            div()
+                                .w(px(105.))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(c_muted())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(flags_str),
+                        )
+                        .child(
+                            div()
+                                .id(("cookie-origin-badge", idx))
+                                .w(px(155.))
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(c_bg_card())
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(row.badge_color)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.selected_cookie = Some(key_badge.clone());
+                                    if let Some((seq, tab)) = jump {
+                                        this.jump_to_request(seq, tab, cx);
+                                    } else {
+                                        if !has_origins {
+                                            this.store.write().unwrap().status_text =
+                                                "该 Cookie 来自历史缓存，可点击「重置环境」重新捕获首包来源"
+                                                    .into();
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(row.badge_text),
+                        ),
+                );
+            }
+        }
+
+        let mut root = v_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .bg(c_bg_app())
+                    .border_1()
+                    .border_color(c_border())
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(30.))
+                            .px_3()
+                            .gap_2()
+                            .items_center()
+                            .bg(c_bg_card())
+                            .border_b_1()
+                            .border_color(c_border())
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c_muted())
+                            .child(div().w(px(145.)).flex_shrink_0().child("Name"))
+                            .child(div().flex_1().min_w_0().child("Value (点击行查看来源)"))
+                            .child(div().w(px(140.)).flex_shrink_0().child("Domain"))
+                            .child(div().w(px(105.)).flex_shrink_0().child("属性"))
+                            .child(div().w(px(155.)).flex_shrink_0().child("来源 (点击跳转)")),
+                    )
+                    .child(
+                        div()
+                            .id("cookies-table-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(table_body),
+                    ),
+            );
+
+        if let Some((entry, origins)) = selected_row {
+            let copy_kv = format!("{}={}", entry.name, entry.value);
+            let copy_val = entry.value.clone();
+            let mut origin_list = v_flex().w_full().gap_2();
+
+            if origins.is_empty() {
+                origin_list = origin_list.child(
+                    div()
+                        .text_xs()
+                        .text_color(c_muted())
+                        .child("未在本次录制中捕获到写入事件（该 Cookie 为浏览器历史遗留，点击顶部「重置环境」重新录制即可捕获首次下发来源）。"),
+                );
+            } else {
+                for (oi, (origin, jump_seq)) in origins.into_iter().enumerate() {
+                    match origin {
+                        CookieOrigin::ServerSetCookie {
+                            seq,
+                            method,
+                            url,
+                            status,
+                            raw_set_cookie,
+                            ..
+                        } => {
+                            origin_list = origin_list.child(
+                                v_flex()
+                                    .w_full()
+                                    .bg(c_bg_app())
+                                    .border_1()
+                                    .border_color(c_border())
+                                    .rounded(px(6.))
+                                    .p_2()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(c_green())
+                                                    .child(format!(
+                                                        "服务端 Set-Cookie · #{seq} {method} {}",
+                                                        status
+                                                            .map(|s| s.to_string())
+                                                            .unwrap_or_default()
+                                                    )),
+                                            )
+                                            .child(div().flex_1())
+                                            .child(
+                                                Button::new(("btn-jump-srv", oi))
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label(format!("跳转至请求 #{seq} →"))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.jump_to_request(seq, 0, cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c_muted())
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(url),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c_text())
+                                            .child(raw_set_cookie),
+                                    ),
+                            );
+                        }
+                        CookieOrigin::JsWrite {
+                            api,
+                            page_url,
+                            raw_cookie,
+                            script_url,
+                            line,
+                            col,
+                            stack,
+                            ..
+                        } => {
+                            let stack_copy = stack.clone();
+                            let loc_label = match (script_url.as_deref(), line, col) {
+                                (Some(u), Some(l), Some(c)) => format!("{u}:{l}:{c}"),
+                                (Some(u), Some(l), None) => format!("{u}:{l}"),
+                                (Some(u), None, _) => u.to_string(),
+                                _ => page_url.clone(),
+                            };
+
+                            let mut header = h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(c_orange())
+                                        .child(format!("前端 JS 写入 ({api})")),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new(("btn-copy-stack", oi))
+                                        .outline()
+                                        .xsmall()
+                                        .label("复制调用栈")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                stack_copy.clone(),
+                                            ));
+                                            this.store.write().unwrap().status_text =
+                                                "已复制 JS 写 Cookie 调用栈".into();
+                                            cx.notify();
+                                        })),
+                                );
+
+                            if let Some(seq) = jump_seq {
+                                header = header.child(
+                                    Button::new(("btn-jump-js", oi))
+                                        .primary()
+                                        .xsmall()
+                                        .label(format!("跳转至 JS 请求 #{seq} →"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.jump_to_request(seq, 2, cx);
+                                        })),
+                                );
+                            }
+
+                            origin_list = origin_list.child(
+                                v_flex()
+                                    .w_full()
+                                    .bg(c_bg_app())
+                                    .border_1()
+                                    .border_color(c_border())
+                                    .rounded(px(6.))
+                                    .p_2()
+                                    .gap_1()
+                                    .child(header)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c_accent())
+                                            .child(format!("位置: {loc_label}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c_text())
+                                            .child(format!("赋值: {raw_cookie}")),
+                                    )
+                                    .child(div().text_xs().text_color(c_muted()).child(stack)),
+                            );
+                        }
+                    }
                 }
             }
-            ver.fetch_add(1, Ordering::Relaxed);
-        });
+
+            root = root.child(
+                v_flex()
+                    .w_full()
+                    .max_h(px(290.))
+                    .bg(c_bg_card())
+                    .border_1()
+                    .border_color(c_border())
+                    .rounded(px(8.))
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c_accent())
+                                    .child(entry.name.clone()),
+                            )
+                            .child(
+                                div().text_xs().text_color(c_muted()).child(format!(
+                                    "{} · path={} · {}",
+                                    entry.domain,
+                                    entry.path,
+                                    format_cookie_expires(entry.expires)
+                                )),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("btn-copy-ck-val")
+                                    .outline()
+                                    .xsmall()
+                                    .label("复制 Value")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_val.clone(),
+                                        ));
+                                        this.store.write().unwrap().status_text =
+                                            "已复制 Cookie Value".into();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-copy-ck-kv")
+                                    .outline()
+                                    .xsmall()
+                                    .label("复制 k=v")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_kv.clone(),
+                                        ));
+                                        this.store.write().unwrap().status_text =
+                                            "已复制 Cookie k=v".into();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("cookie-origin-detail-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .bg(c_bg_app())
+                                            .rounded(px(6.))
+                                            .p_2()
+                                            .text_xs()
+                                            .text_color(c_text())
+                                            .child(entry.value),
+                                    )
+                                    .child(origin_list),
+                            ),
+                    ),
+            );
+        }
+
+        root
     }
 }
 
@@ -1356,13 +1904,16 @@ fn render_kv_section(title: &str, value: &serde_json::Value) -> Div {
                     .as_str()
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| v.to_string());
-                let is_cookie_header =
-                    matches!(k.to_ascii_lowercase().as_str(), "set-cookie" | "cookie");
+                let is_cookie_header = matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "set-cookie" | "cookie"
+                );
                 let key_color = if is_cookie_header {
                     c_orange()
                 } else {
                     c_accent()
                 };
+
                 box_el = box_el.child(
                     h_flex()
                         .w_full()
@@ -1466,22 +2017,25 @@ fn render_code_section(
         );
     }
 
-    v_flex().w_full().gap_2().child(header).child(
-        div()
-            .w_full()
-            .bg(c_bg_app())
-            .border_1()
-            .border_color(c_border())
-            .rounded(px(8.))
-            .p_3()
-            .text_xs()
-            .text_color(c_text())
-            .child(content.to_string()),
-    )
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(header)
+        .child(
+            div()
+                .w_full()
+                .bg(c_bg_app())
+                .border_1()
+                .border_color(c_border())
+                .rounded(px(8.))
+                .p_3()
+                .text_xs()
+                .text_color(c_text())
+                .child(content.to_string()),
+        )
 }
 
 fn main() {
-    // 关键：Windows 内置 WebView2 子进程入口，必须在 GPUI 启动前直接接管主线程
     #[cfg(target_os = "windows")]
     if inspector_core::launcher::maybe_run_internal_webview() {
         return;
