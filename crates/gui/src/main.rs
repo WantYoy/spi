@@ -171,7 +171,7 @@ impl InspectorApp {
 
         // URL 输入框按回车直接开始录制
         let sub_url = cx.subscribe_in(&url_input, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::PressEnter) && this.browser_child.is_none() {
+            if matches!(ev, InputEvent::PressEnter{ .. }) && this.browser_child.is_none() {
                 this.start_session(cx);
             }
         });
@@ -898,7 +898,7 @@ impl InspectorApp {
                                     "JS 调用栈",
                                     "Storage / Cookies / WS",
                                 ]
-                                .map(Tab::new),
+                                .map(|label| Tab::new().label(label)),
                             )
                             .selected_index(self.detail_tab)
                             .on_click(cx.listener(|this, ix: &usize, _, cx| {
@@ -1179,7 +1179,7 @@ impl InspectorApp {
                                     "Storage 时间线",
                                     "WebSocket 帧",
                                 ]
-                                .map(Tab::new),
+                                .map(|label| Tab::new().label(label)),
                             )
                             .selected_index(self.storage_sub_tab)
                             .on_click(cx.listener(|this, ix: &usize, _, cx| {
