@@ -1,8 +1,6 @@
 use clap::{Parser, ValueEnum};
 use inspector_core::{
-    launcher::{pick_free_port, spawn_system_browser},
-    recorder::{RecorderCmd, run_cdp_recorder},
-    store::new_shared_store,
+    launcher::{kill_browser_process, pick_free_port, reset_profile_dir, spawn_system_browser}, recorder::{RecorderCmd, run_cdp_recorder}, store::new_shared_store,
 };
 use std::path::PathBuf;
 use tokio::sync::mpsc;
