@@ -17,9 +17,11 @@ use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::*;
 
 use inspector_core::{
-    launcher::{LaunchEngine, pick_free_port, spawn_system_browser},
-    recorder::{RecorderCmd, run_cdp_recorder},
-    store::{NetworkRecord, SharedStore, new_shared_store},
+    launcher::{
+        kill_browser_process, pick_free_port, reset_profile_dir, spawn_system_browser, LaunchEngine,
+    },
+    recorder::{run_cdp_recorder, RecorderCmd},
+    store::{new_shared_store, NetworkRecord, SharedStore},
 };
 use tokio::sync::mpsc;
 
@@ -328,8 +330,7 @@ impl InspectorApp {
             let _ = tx.try_send(RecorderCmd::Stop);
         }
         if let Some(mut child) = self.browser_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_browser_process(&mut child);
         }
         {
             let mut w = self.store.write().unwrap();
@@ -529,6 +530,13 @@ impl InspectorApp {
                             .small()
                             .label("导出 JSON")
                             .on_click(cx.listener(|this, _, _, cx| this.export_json(cx))),
+                    )
+                    .child(
+                        Button::new("btn-reset-env")
+                            .outline()
+                            .small()
+                            .label("重置环境")
+                            .on_click(cx.listener(|this, _, _, cx| this.reset_browser_env(cx))),
                     )
                     // 右侧状态提示（自动截断，不撑破布局）
                     .child(
@@ -1214,6 +1222,38 @@ impl InspectorApp {
                     ),
             )
     }
+
+    fn reset_browser_env(&mut self, cx: &mut Context<Self>) {
+        // 先停录并彻底杀掉正在运行的浏览器进程树，释放文件锁
+        self.stop_session(cx);
+
+        {
+            let mut w = self.store.write().unwrap();
+            w.clear_storage_snapshots();
+            w.status_text = "正在重置浏览器环境（清空 Cookie / Storage / 缓存）...".into();
+        }
+        cx.notify();
+
+        let profile_dir = self.profile_dir.clone();
+        let store = self.store.clone();
+        let ver = self.data_version.clone();
+
+        std::thread::spawn(move || {
+            let res = reset_profile_dir(&profile_dir);
+            let mut w = store.write().unwrap();
+            match res {
+                Ok(_) => {
+                    w.status_text =
+                        "浏览器已恢复至初始状态（Cookie/Storage/缓存已清空），可重新开始录制"
+                            .into();
+                }
+                Err(e) => {
+                    w.status_text = format!("重置失败: {e}");
+                }
+            }
+            ver.fetch_add(1, Ordering::Relaxed);
+        });
+    }
 }
 
 impl Drop for InspectorApp {
@@ -1222,8 +1262,7 @@ impl Drop for InspectorApp {
             let _ = tx.try_send(RecorderCmd::Stop);
         }
         if let Some(mut child) = self.browser_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_browser_process(&mut child);
         }
     }
 }

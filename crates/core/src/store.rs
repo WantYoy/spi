@@ -530,6 +530,14 @@ impl RecorderState {
             rec.error_text = Some(msg);
         }
     }
+    
+    /// 清空内存中残留的旧 Cookie / localStorage 快照
+    pub fn clear_storage_snapshots(&mut self) {
+        self.mirrored_local_storage.clear();
+        self.storage_timeline.clear();
+        self.final_cookies = serde_json::Value::Null;
+        self.final_page_local_storage = serde_json::Value::Null;
+    }
 }
 
 pub type SharedStore = Arc<RwLock<RecorderState>>;

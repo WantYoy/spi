@@ -41,6 +41,10 @@ struct Cli {
     /// 导出时自动过滤掉图片/字体/CSS等静态资源
     #[arg(long, default_value_t = false)]
     no_static: bool,
+
+    /// 启动前将浏览器恢复至初始状态（清空全部 Cookie / localStorage / 缓存）
+    #[arg(long, default_value_t = false)]
+    clean: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -52,6 +56,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let cli = Cli::parse();
     let rt = tokio::runtime::Runtime::new()?;
+    if cli.clean {
+        println!("[*] 正在重置浏览器环境（清空 Cookie / Storage / 缓存）...");
+        reset_profile_dir(&cli.profile_dir)?;
+    }
     rt.block_on(run_cli(cli))
 }
 
@@ -90,7 +98,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync
             println!("\n[*] 收到 Ctrl+C，正在抓取最终快照并导出...");
             let _ = cmd_tx.send(RecorderCmd::Stop).await;
             let _ = rec_handle.await;
-            let _ = child.kill();
+            kill_browser_process(&mut child);
         }
         _ = &mut rec_handle => {
             println!("\n[*] 检测到浏览器已关闭，自动停止录制并导出...");

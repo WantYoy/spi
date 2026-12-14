@@ -185,3 +185,48 @@ fn run_windows_webview_main_thread(url: String, port: u16, profile_dir: PathBuf)
         }
     });
 }
+
+/// 彻底关闭浏览器进程（Windows 下结束整个进程树，防止子进程残留占用 profile 文件锁）
+pub fn kill_browser_process(child: &mut std::process::Child) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid = child.id();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 将浏览器恢复至全新初始状态（清空全部 Cookie / localStorage / IndexedDB / 缓存）
+pub fn reset_profile_dir(profile_dir: &Path) -> Result<(), String> {
+    let target = clean_abs_path(profile_dir).map_err(|e| e.to_string())?;
+    if !target.exists() {
+        std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    // Windows 下浏览器进程退出后文件锁释放可能有 100~500ms 延迟，做短暂重试
+    let mut last_err = None;
+    for _ in 0..10 {
+        match std::fs::remove_dir_all(&target) {
+            Ok(_) => {
+                std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+
+    Err(format!(
+        "清空浏览器目录失败（可能仍有浏览器窗口未关闭）: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
