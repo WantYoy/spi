@@ -172,9 +172,10 @@ pub struct RecorderState {
     pub next_seq: u64,
     pub network: Vec<NetworkRecord>,
     pub deleted_ids: HashSet<String>,
-    /// 缓存早到的 ExtraInfo 原始头（防止乱序丢 Cookie / Set-Cookie）
     pub pending_req_extra: HashMap<String, serde_json::Value>,
     pub pending_resp_extra: HashMap<String, (serde_json::Value, i64)>,
+    /// 缓存早到的 Fetch 响应体 (body, is_base64)
+    pub pending_resp_body: HashMap<String, (String, bool)>,
     pub websocket_frames: Vec<WsFrameRecord>,
     pub storage_timeline: Vec<StorageEventRecord>,
     pub mirrored_local_storage: HashMap<String, HashMap<String, String>>,
@@ -214,11 +215,9 @@ impl RecorderState {
         if self.deleted_ids.contains(&rec.request_id) {
             return;
         }
-        // 如果 RequestWillBeSentExtraInfo 提前到达，立刻合并
         if let Some(extra_h) = self.pending_req_extra.remove(&rec.request_id) {
             merge_header_maps(&mut rec.request_headers, &extra_h);
         }
-        // 如果 ResponseReceivedExtraInfo 提前到达，立刻合并
         if let Some((resp_extra_h, st_code)) = self.pending_resp_extra.remove(&rec.request_id) {
             if rec.status.is_none() {
                 rec.status = Some(st_code);
@@ -228,9 +227,56 @@ impl RecorderState {
                 .get_or_insert_with(|| serde_json::json!({}));
             merge_header_maps(target, &resp_extra_h);
         }
+        // 如果 Fetch 提前拿到了响应体，立刻写入
+        if let Some((body, is_b64)) = self.pending_resp_body.remove(&rec.request_id) {
+            rec.response_body = Some(body);
+            rec.is_base64_body = is_b64;
+        }
         self.next_seq += 1;
         rec.seq = self.next_seq;
         self.network.push(rec);
+    }
+
+    pub fn update_body(&mut self, request_id: &str, body: String, base64: bool) {
+        if self.deleted_ids.contains(request_id) {
+            return;
+        }
+        let (final_body, is_b64) = normalize_body(body, base64);
+        if let Some(rec) = self
+            .network
+            .iter_mut()
+            .rev()
+            .find(|r| r.request_id == request_id)
+        {
+            rec.response_body = Some(final_body);
+            rec.is_base64_body = is_b64;
+        } else {
+            self.pending_resp_body
+                .insert(request_id.to_string(), (final_body, is_b64));
+        }
+    }
+
+    /// 当 Fetch 事件未附带 network_id 时的兜底按 URL 匹配写入
+    pub fn update_body_by_url(&mut self, url: &str, body: String, base64: bool) {
+        let (final_body, is_b64) = normalize_body(body, base64);
+        if let Some(rec) = self
+            .network
+            .iter_mut()
+            .rev()
+            .find(|r| r.url == url && r.response_body.is_none())
+        {
+            rec.response_body = Some(final_body);
+            rec.is_base64_body = is_b64;
+        }
+    }
+
+    pub fn has_body(&self, request_id: &str) -> bool {
+        self.network
+            .iter()
+            .rev()
+            .find(|r| r.request_id == request_id)
+            .and_then(|r| r.response_body.as_ref())
+            .is_some()
     }
 
     pub fn update_post_data(&mut self, request_id: &str, post_data: String) {
@@ -356,21 +402,6 @@ impl RecorderState {
         true
     }
 
-    pub fn update_body(&mut self, request_id: &str, body: String, base64: bool) {
-        if self.deleted_ids.contains(request_id) {
-            return;
-        }
-        if let Some(rec) = self
-            .network
-            .iter_mut()
-            .rev()
-            .find(|r| r.request_id == request_id)
-        {
-            rec.response_body = Some(body);
-            rec.is_base64_body = base64;
-        }
-    }
-
     /// 按 #ID 删除单条记录
     pub fn remove_by_seq(&mut self, seq: u64) {
         if let Some(pos) = self.network.iter().position(|r| r.seq == seq) {
@@ -433,6 +464,7 @@ impl RecorderState {
         self.storage_timeline.clear();
         self.pending_req_extra.clear();
         self.pending_resp_extra.clear();
+        self.pending_resp_body.clear();
         self.next_seq = 0;
     }
 
@@ -550,4 +582,43 @@ pub fn new_shared_store() -> SharedStore {
         status_text: "就绪".into(),
         ..Default::default()
     }))
+}
+
+/// 将 Fetch.getResponseBody 返回的 Base64 文本（如 HTML/JSON/JS）自动解码为可读 UTF-8
+fn try_decode_base64_utf8(input: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    let text = String::from_utf8(out).ok()?;
+    if text.contains('\0') {
+        return None;
+    }
+    Some(text)
+}
+
+fn normalize_body(body: String, base64: bool) -> (String, bool) {
+    if base64 {
+        if let Some(decoded) = try_decode_base64_utf8(&body) {
+            return (decoded, false);
+        }
+    }
+    (body, base64)
 }
